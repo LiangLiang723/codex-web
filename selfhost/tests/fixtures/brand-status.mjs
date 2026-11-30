@@ -6,10 +6,8 @@ import { browserStateFixture } from "./browser-state.mjs";
 export async function prepareStatusBrowserPage(page) {
   const allActions = Boolean(process.env.SELFHOST_ALL_PET_ACTIONS);
   const styled = Boolean(process.env.SELFHOST_BOT_MATERIALS_TEST);
-  // 在页面安装桌宠计时器前统一时钟，保证进入工作状态时能取消之前的空闲计时器。
-  if (process.env.SELFHOST_ANATOMY_CLOCK_TEST || (allActions && page.viewportSize().width === 1236)) {
-    await page.clock.install();
-  }
+  // 工具短间隙的验收需要控制页面启动时创建的计时器。
+  await page.clock.install();
   await page.addInitScript(() => {
     localStorage.setItem("selfhost.auth", "status-test-fixture");
   });
@@ -59,6 +57,101 @@ async function verifyFullPetActionRound(page, pet) {
   console.log("PASS all 53 native states in a live pet rotation");
 }
 
+async function verifyWorkCadence(page, pet, workingLine, emit, turn) {
+  const petAvatar = pet.locator('[data-codex-bot="working"]');
+  const lineAvatar = workingLine.locator('[data-codex-bot="working"]');
+  const assertSharedMotion = async (motion) => {
+    assert.equal(await petAvatar.getAttribute("data-bot-motion"), motion, "Conversation pet motion");
+    assert.equal(await lineAvatar.getAttribute("data-bot-motion"), motion, "Work row motion");
+  };
+  const start = async (name) => {
+    const item = {
+      id: `cadence-${name}`,
+      turnId: turn.id,
+      type: "commandExecution",
+      command: `cat /fixture/${name}.txt`,
+      commandActions: [{ type: "read", name: `${name}.txt`, path: `/fixture/${name}.txt`, command: `cat ${name}.txt` }],
+      status: "inProgress",
+      startedAtMs: 1_000,
+    };
+    emit({ type: "timeline.item.upsert", item });
+    await page.clock.runFor(100);
+    return item;
+  };
+  const complete = (item) => emit({
+    type: "timeline.item.upsert",
+    item: { ...item, status: "completed", completedAtMs: 2_000 },
+  });
+
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+  try {
+    emit({ type: "turn.started", turn });
+    await page.clock.runFor(100);
+    await assertSharedMotion("progress");
+    await page.clock.runFor(2_400);
+    await assertSharedMotion("working");
+
+    for (const name of ["short-a", "short-b"]) {
+      const command = await start(name);
+      await page.clock.runFor(250);
+      await assertSharedMotion("working");
+      complete(command);
+      await page.clock.runFor(250);
+      await assertSharedMotion("working");
+    }
+
+    const sustained = await start("sustained");
+    await page.clock.runFor(1_000);
+    await assertSharedMotion("running");
+    complete(sustained);
+    await page.clock.runFor(250);
+    await assertSharedMotion("running");
+    await page.clock.runFor(850);
+    await assertSharedMotion("working");
+
+    const approval = await start("approval");
+    await page.clock.runFor(250);
+    await assertSharedMotion("working");
+    const requestId = 241;
+    emit({ type: "timeline.item.upsert", item: {
+      ...approval,
+      status: "waitingForApproval",
+      pendingApproval: {
+        requestId,
+        method: "item/commandExecution/requestApproval",
+        params: { command: approval.command },
+      },
+    } });
+    const choices = page.getByRole("listbox", { name: "需要权限" });
+    await page.clock.runFor(100);
+    await choices.waitFor();
+    assert.equal(await petAvatar.getAttribute("data-bot-motion"), "blocked");
+    await page.clock.runFor(1_000);
+    assert.equal(await petAvatar.getAttribute("data-bot-motion"), "blocked");
+    emit({ type: "serverRequest.resolved", requestId });
+    complete(approval);
+    await page.clock.runFor(100);
+    await choices.waitFor({ state: "hidden" });
+    await assertSharedMotion("working");
+
+    const ending = await start("ending");
+    await assertSharedMotion("working");
+    emit({ type: "turn.completed", turn: {
+      ...turn,
+      status: "completed",
+      items: [...turn.items, { ...ending, status: "completed", completedAtMs: 2_000 }],
+    } });
+    const finished = pet.locator('[data-codex-bot="idle"][data-bot-motion="finished"]');
+    await page.clock.runFor(100);
+    await finished.waitFor({ state: "attached" });
+    await page.clock.runFor(1_000);
+    assert.equal(await finished.count(), 1, "A pending tool motion must not resume after completion");
+    console.log("PASS shared work motion through brief tools, sustained work, approval, and completion");
+  } finally {
+    await page.clock.resume();
+  }
+}
+
 export async function verifyBotStatus(page, pet, emit) {
   const fullRound = Boolean(process.env.SELFHOST_ALL_PET_ACTIONS) && page.viewportSize().width === 1236;
   const activityTurnId = "bot-activity-fixture";
@@ -67,25 +160,29 @@ export async function verifyBotStatus(page, pet, emit) {
     type: "userMessage",
     content: [{ type: "text", text: "检查 Bot 工作状态" }],
   };
-  emit({
-    type: "turn.started",
-    turn: {
-      id: activityTurnId,
-      status: "inProgress",
-      startedAt: Math.floor(Date.now() / 1000),
-      items: [activityUser],
-    },
-  });
+  const activityTurn = {
+    id: activityTurnId,
+    status: "inProgress",
+    startedAt: Math.floor(Date.now() / 1000),
+    items: [activityUser],
+  };
   const workingPet = pet.locator('[data-codex-bot="working"]');
-  await workingPet.waitFor();
   const anatomyEnabled = (await page.locator('meta[name="codex-bot-anatomy"]').count()) === 1;
   const styled = anatomyEnabled && process.env.SELFHOST_BOT_MATERIALS_TEST;
-  await pet.locator("[data-bot-mirrored]").waitFor();
   const workingLine = page.locator("[data-chat-loading-icon]");
+  if (anatomyEnabled) {
+    await verifyWorkCadence(page, pet, workingLine, emit, {
+      ...activityTurn,
+      id: "bot-work-cadence-fixture",
+      items: [{ ...activityUser, id: "bot-work-cadence-user", content: [{ type: "text", text: "检查桌宠动作过渡" }] }],
+    });
+  }
+  emit({ type: "turn.started", turn: activityTurn });
+  await workingPet.waitFor();
+  await pet.locator("[data-bot-mirrored]").waitFor();
   await workingLine.locator('[data-codex-bot="working"]').waitFor();
   if (anatomyEnabled) {
     assert.equal(await workingLine.locator('[data-codex-bot="working"]').getAttribute("viewBox"), "0 0 20 20");
-    await verifyAnatomyMotion(workingLine.locator('[data-bot-motion="progress"]'));
     await verifyAnatomyMotion(workingLine.locator('[data-bot-motion="working"]'));
     if (styled) {
       await verifyPaintedBots(workingLine, "fluffy", 1, "#c74ef3");
