@@ -1,7 +1,9 @@
 import { renderGlass } from '../glass/renderer.ts';
 import type { CanvasMaterial } from './material.ts';
 
-/** Opt-in glass finish. No WebGL context is created until the first render. */
+export { subscribeGlassReady as subscribeReady } from '../glass/renderer.ts';
+
+/** Opt-in glass finish with on-demand WebGL initialization. */
 export const glass: CanvasMaterial = {
   id: 'glass',
   margin: 3,

@@ -331,19 +331,32 @@ function bakeVolume3D(vol: Volume, nxy: number, nz: number) {
   };
 }
 
-function link(gl: WebGL2RenderingContext, vertex: string, fragment: string): WebGLProgram {
-  const program = gl.createProgram()!;
-  for (const [kind, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]] as const) {
-    const shader = gl.createShader(kind)!;
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? 'glass shader compilation failed');
-    gl.attachShader(program, shader);
-    gl.deleteShader(shader);
+async function link(gl: WebGL2RenderingContext, completionStatus: number, signal: AbortSignal): Promise<WebGLProgram | null> {
+  const program = gl.createProgram();
+  if (!program) return null;
+  let linked = false;
+  try {
+    for (const [kind, source] of [[gl.VERTEX_SHADER, vertexShader], [gl.FRAGMENT_SHADER, fragmentShader]] as const) {
+      const shader = gl.createShader(kind);
+      if (!shader) return null;
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+      gl.deleteShader(shader);
+    }
+    gl.linkProgram(program);
+    // 编译和链接状态都可能同步等待 GPU 进程，只有完成查询可以在等待期间调用。
+    do {
+      await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+      if (signal.aborted || gl.isContextLost()) return null;
+    } while (!gl.getProgramParameter(program, completionStatus));
+
+    linked = gl.getProgramParameter(program, gl.LINK_STATUS);
+    if (!linked) throw new Error(gl.getProgramInfoLog(program) || 'glass shader linking failed');
+    return program;
+  } finally {
+    if (!linked && !signal.aborted) gl.deleteProgram(program);
   }
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? 'glass shader linking failed');
-  return program;
 }
 
 function colorReader(): (color: string) => Rgb {
@@ -369,15 +382,7 @@ function colorReader(): (color: string) => Rgb {
 
 type Renderer = (shape: GlassShape, view: ViewBasis, look: GlassLook, scale: number) => GlassImage | null;
 
-function createRenderer(onContextRestored: () => void): Renderer | null {
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = MIN_PIXELS;
-  const gl = canvas.getContext('webgl2', { alpha: true, antialias: false, premultipliedAlpha: true, preserveDrawingBuffer: false });
-  if (!gl) return null;
-  canvas.addEventListener('webglcontextlost', (e) => e.preventDefault());
-  canvas.addEventListener('webglcontextrestored', onContextRestored);
-
-  const program = link(gl, vertexShader, fragmentShader);
+function createRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext, program: WebGLProgram): Renderer {
   gl.useProgram(program);
   const uniform = (name: string) => gl.getUniformLocation(program, name);
   const u = {
@@ -615,20 +620,75 @@ function createRenderer(onContextRestored: () => void): Renderer | null {
   };
 }
 
-let renderer: Renderer | null | undefined;
+interface GlassState {
+  gl: WebGL2RenderingContext;
+  renderer: Renderer | null;
+}
+
+let glassState: GlassState | null | undefined;
+const readyListeners = new Set<(ready: boolean) => void>();
+
+function publishRenderer(state: GlassState, next: Renderer | null) {
+  if (state.renderer === next) return;
+  state.renderer = next;
+  invalidateMaterialCache();
+  requestFrame();
+  for (const listener of readyListeners) listener(next !== null);
+}
+
+function warnUnavailable(error: unknown) {
+  console.warn('open-bot-avatar: glass is unavailable, drawing flat', error);
+}
+
+function startGlass() {
+  if (glassState !== undefined) return;
+  glassState = null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = MIN_PIXELS;
+    const gl = canvas.getContext('webgl2', { alpha: true, antialias: false, premultipliedAlpha: true, preserveDrawingBuffer: false });
+    if (!gl) return;
+
+    const state: GlassState = { gl, renderer: null };
+    let linking: AbortController | undefined;
+    const initialize = async () => {
+      try {
+        const parallel = state.gl.getExtension('KHR_parallel_shader_compile');
+        // D3D11 的 HLSL 编译可能长时间未完成。缺少非阻塞查询时继续显示纯色。
+        if (!parallel) return;
+
+        // 上下文丢失时清除可用的渲染器，保留同一个 WebGL 上下文等待恢复事件。
+        glassState = state;
+        linking = new AbortController();
+        const { signal } = linking;
+        const program = await link(state.gl, parallel.COMPLETION_STATUS_KHR, signal);
+        if (program && !signal.aborted && !state.gl.isContextLost()) {
+          publishRenderer(state, createRenderer(canvas, state.gl, program));
+        }
+      } catch (error) {
+        warnUnavailable(error);
+      }
+    };
+    canvas.addEventListener('webglcontextlost', (event) => {
+      event.preventDefault();
+      linking?.abort();
+      publishRenderer(state, null);
+    });
+    canvas.addEventListener('webglcontextrestored', initialize);
+    void initialize();
+  } catch (error) {
+    warnUnavailable(error);
+  }
+}
+
+export function subscribeGlassReady(listener: (ready: boolean) => void): () => void {
+  startGlass();
+  readyListeners.add(listener);
+  listener(Boolean(glassState?.renderer));
+  return () => { readyListeners.delete(listener); };
+}
 
 export function renderGlass(shape: GlassShape, view: ViewBasis, look: GlassLook, scale: number): GlassImage | null {
-  if (renderer === undefined) {
-    renderer = null;
-    try {
-      renderer = createRenderer(() => {
-        renderer = undefined;
-        invalidateMaterialCache();
-        requestFrame();
-      });
-    } catch (error) {
-      console.warn('open-bot-avatar: glass is unavailable, drawing flat', error);
-    }
-  }
-  return renderer?.(shape, view, look, scale) ?? null;
+  startGlass();
+  return glassState?.renderer?.(shape, view, look, scale) ?? null;
 }

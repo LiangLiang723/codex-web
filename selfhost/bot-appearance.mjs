@@ -20,6 +20,7 @@ export function installBotAppearance(document, materials, favicon) {
   let preference;
   let palette;
   let revision = 0;
+  let unsubscribeReady;
 
   function pattern(texture) {
     let node = byTexture.get(texture);
@@ -92,6 +93,14 @@ export function installBotAppearance(document, materials, favicon) {
     updateFavicon();
   }
 
+  function applyPalette(next) {
+    palette = next;
+    defs.replaceChildren();
+    paints = new Map();
+    byTexture = new WeakMap();
+    notify();
+  }
+
   function refresh() {
     const custom = root.style.getPropertyValue(colorProperty);
     const customColor = /^#[0-9a-f]{6}$/iu.test(custom) ? custom.toLowerCase() : null;
@@ -109,11 +118,9 @@ export function installBotAppearance(document, materials, favicon) {
       return;
     }
     const request = ++revision;
-    palette = null;
-    defs.replaceChildren();
-    paints = new Map();
-    byTexture = new WeakMap();
-    notify();
+    unsubscribeReady?.();
+    unsubscribeReady = undefined;
+    applyPalette(null);
 
     if (!Object.hasOwn(materials, material)) return;
     const path = materials[material];
@@ -123,8 +130,15 @@ export function installBotAppearance(document, materials, favicon) {
     void imports.get(path).then((loaded) => {
       // 慢请求返回时只应用当前选择。
       if (request !== revision || !loaded) return;
-      palette = loaded;
-      notify();
+      if (loaded.subscribeReady) {
+        // 标签图标也会触发纹理绘制，必须与桌宠一起等到玻璃就绪。
+        unsubscribeReady = loaded.subscribeReady((ready) => {
+          const next = ready ? loaded : null;
+          if (request === revision && next !== palette) applyPalette(next);
+        });
+      } else {
+        applyPalette(loaded);
+      }
     });
   }
 

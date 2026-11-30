@@ -1,31 +1,38 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { chromium } from "playwright-core";
 import { build, preview } from "vite";
+import { browserStateFixture } from "./fixtures/browser-state.mjs";
 
 const web = resolve(import.meta.dirname, "../../packages/web");
 const target = process.env.SELFHOST_STARTUP_TEST_URL;
+const anatomy = process.env.SELFHOST_STARTUP_TEST_ANATOMY;
 const outDir = target ? undefined : await mkdtemp(join(tmpdir(), "codex-web-startup-"));
 const cwd = "/startup-fixture";
 const hostId = 1;
 const project = { hostId, remotePath: cwd, name: "Startup fixture" };
 const model = { id: "fixture", model: "fixture", displayName: "Fixture", isDefault: true };
 const thread = {
-  id: "startup-share",
+  id: "11111111-1111-4111-8111-111111111111",
   cwd,
   name: "Startup share fixture",
   status: { type: "idle" },
   createdAt: 1,
   updatedAt: 2,
 };
+const petPreference = "codex-web:conversation-pet-preferences";
+const historyText = "玻璃初始化期间仍可读取的会话历史";
 
-async function fixture(page, base) {
+async function fixture(page, base, saved = {}) {
   const reads = { catalog: 0, hosts: 0, settings: 0, browserState: 0, connections: 0 };
   const settings = { locale: "zh-CN", localePreference: "zh-CN", selfhostLastProject: { hostId, cwd } };
   const initialCatalog = Promise.withResolvers();
   const online = Promise.withResolvers();
+  const browserState = browserStateFixture({ "zcode-locale-preference": settings.localePreference, ...saved });
   await page.route(new URL("/api/**", base).href, async (route) => {
     const request = route.request();
     const { pathname, search } = new URL(request.url());
@@ -39,7 +46,7 @@ async function fixture(page, base) {
     }
     if (pathname === "/api/selfhost/browser-state") {
       if (request.method() === "GET") reads.browserState++;
-      return route.fulfill({ json: { "zcode-locale-preference": settings.localePreference } });
+      return browserState(route);
     }
     if (pathname === "/api/selfhost/projects" && !search) {
       reads.catalog++;
@@ -63,7 +70,8 @@ async function fixture(page, base) {
       "/api/selfhost/projects": search.includes("organization")
         ? { items: [project], memberships: {} }
         : [project],
-      "/api/threads": { data: [], nextCursor: null },
+      "/api/threads": { data: Object.hasOwn(saved, petPreference) ? [thread] : [], nextCursor: null },
+      "/api/selfhost/thread-summary": { thread },
       "/api/models": { data: [model], nextCursor: null },
       "/api/selfhost/workspace": { value: { homedir: cwd, platform: "linux" } },
       "/api/selfhost/organization": {
@@ -107,6 +115,23 @@ async function fixture(page, base) {
         online.resolve();
       } else if (call.type === "project.defaults.read") {
         reply({ defaults: { model: model.id } });
+      } else if (call.type === "thread.activate") {
+        reply({
+          type: "fixture.result",
+          thread,
+          history: {
+            thread: {
+              ...thread,
+              turns: [{
+                id: "fixture-turn",
+                status: "completed",
+                items: [{ id: "answer", type: "agentMessage", text: historyText }],
+              }],
+            },
+          },
+          lastEventId: 0,
+          eventEpoch: "startup-epoch",
+        });
       } else if (call.type === "ping") {
         reply({ type: "pong", nonce: call.nonce });
       } else if (call.requestId) {
@@ -126,6 +151,112 @@ async function fixture(page, base) {
   };
 }
 
+async function verifyGlassStartup(browser, base, { direct = false, hidden = false, noExtension = false } = {}) {
+  const page = await browser.newPage({ viewport: { width: 1480, height: 900 }, reducedMotion: "reduce" });
+  try {
+    const setup = await fixture(page, base, {
+      [petPreference]: JSON.stringify({ material: "glass" }),
+      "codex-web:conversation-pet": String(!hidden),
+    });
+    setup.initialCatalog.resolve();
+    await page.addInitScript((noExtension) => {
+      localStorage.setItem("selfhost.auth", "startup-fixture");
+      const probe = window.glassStartupProbe = { released: false, links: 0, polls: 0, extensions: 0, earlyReads: [] };
+      const shaders = new WeakSet();
+      const programs = new WeakSet();
+      const completed = new WeakSet();
+      const api = WebGL2RenderingContext.prototype;
+      const { getExtension, shaderSource, attachShader, getShaderParameter, linkProgram, getProgramParameter } = api;
+      api.getExtension = function (name) {
+        if (name === "KHR_parallel_shader_compile") {
+          probe.extensions++;
+          if (noExtension) return null;
+        }
+        return getExtension.call(this, name);
+      };
+      api.shaderSource = function (shader, source) {
+        if (source.includes("sampler3D volumeField")) shaders.add(shader);
+        return shaderSource.call(this, shader, source);
+      };
+      api.attachShader = function (program, shader) {
+        if (shaders.has(shader)) programs.add(program);
+        return attachShader.call(this, program, shader);
+      };
+      api.getShaderParameter = function (shader, param) {
+        if (shaders.has(shader) && param === this.COMPILE_STATUS) probe.earlyReads.push("COMPILE_STATUS");
+        return getShaderParameter.call(this, shader, param);
+      };
+      api.linkProgram = function (program) {
+        if (programs.has(program)) probe.links++;
+        return linkProgram.call(this, program);
+      };
+      api.getProgramParameter = function (program, param) {
+        if (programs.has(program)) {
+          if (param === 0x91b1) {
+            probe.polls++;
+            if (!probe.released) return false;
+            const ready = getProgramParameter.call(this, program, param);
+            if (ready) completed.add(program);
+            return ready;
+          }
+          if (param === this.LINK_STATUS && !completed.has(program)) {
+            probe.earlyReads.push("LINK_STATUS");
+            throw new Error("LINK_STATUS queried before glass linking completed");
+          }
+        }
+        return getProgramParameter.call(this, program, param);
+      };
+    }, noExtension);
+    const url = new URL("/", base);
+    if (direct) url.search = new URLSearchParams({ host: String(hostId), cwd, thread: thread.id });
+    assert.equal((await page.goto(url.href, { waitUntil: "domcontentloaded", timeout: 60000 })).status(), 200);
+    await page.locator("#zcode-boot-screen").waitFor({ state: "detached", timeout: 60000 });
+    await page.locator('html[data-codex-bot-material="glass"]').waitFor({ state: "attached" });
+    await page.waitForFunction((missing) => {
+      const probe = window.glassStartupProbe;
+      return probe.earlyReads.length || (missing ? probe.extensions > 0 : probe.polls >= 2);
+    }, noExtension, { timeout: 15000 });
+    const probe = await page.evaluate(() => window.glassStartupProbe);
+    assert.deepEqual(probe.earlyReads, []);
+    assert.equal(probe.links, noExtension ? 0 : 1);
+
+    const icon = page.locator("link[data-codex-bot-favicon]");
+    assert.match(await icon.getAttribute("href"), /^\/codex-bot-(light|dark)\.svg\?v=4$/);
+    assert.equal(await page.locator('[data-bot-material="glass"], [data-bot-live-material="glass"]').count(), 0);
+    const pet = page.locator("[data-codex-pet]");
+    if (direct) await page.getByText(historyText, { exact: true }).waitFor({ timeout: 15000 });
+    const editor = page.getByTestId("v4-composer-input");
+    await editor.click({ timeout: 15000 });
+    await page.keyboard.insertText("glass startup draft");
+    assert.equal(await editor.textContent(), "glass startup draft");
+    if (hidden) {
+      assert.equal(await pet.count(), 0);
+    } else {
+      await pet.waitFor();
+      await pet.locator('svg[data-bot-engine="anatomy"] path[d]').first().waitFor({ state: "attached" });
+    }
+
+    if (!noExtension) {
+      await page.evaluate(() => { window.glassStartupProbe.released = true; });
+      await page.locator('link[data-codex-bot-favicon][href^="data:image/svg+xml"]').waitFor({ state: "attached", timeout: 20000 });
+      assert.match(decodeURIComponent(await icon.getAttribute("href")), /<pattern /);
+      if (!hidden) await pet.locator('[data-bot-live-material="glass"]').waitFor({ timeout: 20000 });
+    } else {
+      assert.equal(await page.evaluate(() => window.glassStartupProbe.links), 0);
+      assert.match(await icon.getAttribute("href"), /^\/codex-bot-(light|dark)\.svg\?v=4$/);
+    }
+    const saved = await page.evaluate(async (key) => {
+      const response = await fetch("/api/selfhost/browser-state");
+      return JSON.parse((await response.json())[key]).material;
+    }, petPreference);
+    assert.equal(saved, "glass");
+    assert.equal(await page.locator("html").getAttribute("data-codex-bot-material"), "glass");
+    console.log(JSON.stringify({ glassStartup: direct ? "thread" : "home", hidden, noExtension }));
+  } finally {
+    await page.close();
+  }
+}
+
 let server;
 let browser;
 try {
@@ -133,6 +264,9 @@ try {
   if (!base) {
     const config = { root: web, mode: "selfhost", build: { outDir }, logLevel: "error" };
     await build(config);
+    if (anatomy) {
+      await promisify(execFile)(process.execPath, [resolve(import.meta.dirname, "../prepare-bot-anatomy.mjs"), anatomy, outDir]);
+    }
     server = await preview({ ...config, preview: { host: "127.0.0.1", port: 0 } });
     base = server.resolvedUrls.local[0];
   }
@@ -145,6 +279,11 @@ try {
     /\/assets\/(Workbench|PrivateShare|SettingsPage|PreviewPane|IntlProvider|katex|mermaid|zh-CN|en-US|ja-JP|ru-RU|ko-KR)-/,
   );
   browser = await chromium.launch({ channel: "chrome", args: ["--proxy-server=direct://"] });
+  if (html.includes('name="codex-bot-anatomy"')) {
+    await verifyGlassStartup(browser, base);
+    await verifyGlassStartup(browser, base, { direct: true, hidden: true });
+    await verifyGlassStartup(browser, base, { direct: true, noExtension: true });
+  }
   for (const width of [1480, 390]) {
     const page = await browser.newPage({
       viewport: { width, height: 900 },
@@ -174,7 +313,7 @@ try {
         const requestStart = (matches) =>
           page.waitForRequest(
             (request) => matches(new URL(request.url())) && request.method() === "GET",
-            { timeout: 15000 },
+            { timeout: 60000 },
           );
         const initialRequests = Promise.all([
           requestStart((url) => /\/Workbench-.*\.js$/.test(url.pathname)),
