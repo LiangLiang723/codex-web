@@ -425,7 +425,11 @@ SH-TURN-WORK 验收运行 `node selfhost/tests/turn-work-history.mjs`。桌面�
 
 ### 侧栏活动、消息顺序与会话输入设置
 
-侧栏目录以原生 Thread 为行和时间来源。自托管的项目内、置顶区内和时间线的「最近更新」排序与行上的时间标签使用同一份 Codex `recencyAt`，缺少活跃时间的历史使用创建时间。较晚发起新一轮的任务排在较早的任务上方，已运行的任务也遵循这条顺序。流式文本、工具进度、等待确认、恢复和完成均沿用该轮的排序时间。自托管项目侧栏通过工作区 `sessions-index` 按工作区身份和 Thread 合并运行标志。自托管的 `window-controller` 承接目录操作，原生 ZCode Desktop 的窗口 Controller 提供其活动订阅。Gateway 的 `thread.runtime.updated` 在当前主机范围内触发索引补读，前台与后台任务都使用原生 Thread 状态。运行时任务行转圈。`waitingOnApproval` 或 `waitingOnUserInput` 时显示「等待确认」。恢复时继续转圈，结束或中断时停止。重连按原生列表重建索引。目录刷新不能写入会话状态。
+侧栏目录以原生 Thread 为行和时间来源。项目、置顶区与时间线的「最近更新」和相对时间统一使用 Codex `recencyAt`，缺少活跃时间时沿用创建时间。流式文本、等待确认、恢复与完成沿用新一轮的排序时间。Web 经工作区 `sessions-index` 按工作区身份与 Thread 附加运行状态，原生 ZCode Desktop 的窗口 Controller 提供连续活动订阅。
+
+Gateway 优先使用当前 App Server 的原生状态和活动事件。独立 Codex 进程可能共享历史却在当前 App Server 返回 `notLoaded`。对此，Gateway 在有已认证 Web 订阅的主机上，通过现有 SSH worker 批量观察原生运行证据。这条只读路径使用 macOS 和 Linux 主机上的 `lsof` 与 `sqlite3`，检查 paginated 历史索引中匹配 Thread 的最新未结束回合，以及该会话仍由 Codex 进程持有且与该回合时间相符的写锁。两者一致才附加外部执行标志。写锁由执行端管理，状态查询沿用现有目录和只读入口。缺少可用运行证据时，可继续查看已有历史。普通历史会话保持原有列表外观。
+
+观察结果属于当前账号及 SSH 主机连接。Web 收到主机活动变化后补读索引，重连重新核实；旧主机或已结束观察的回包作废。观察端丢失写者、收到终态或换成其他写者时清除对应回合的运行标志。一条旧回合不能沿用已确认失效的写者归属。活动标志是临时展示数据，原生目录继续提供行、置顶和排序时间。浏览器收到可信的 `waitingOnApproval` 或 `waitingOnUserInput` 才显示「等待确认」。运行的任务行在选中、悬停、聚焦和置顶时仍显示转圈，置顶操作可在行尾使用。
 
 同一回合的首次用户输入在耗时和最终答复上方。原生历史、实时事件和补读统一投影，补到较早的输入时仍按回合内的实际顺序显示。运行中的引导保留在该输入发生的位置，回合完成引起的折叠不会移动用户输入或复制消息。
 
@@ -437,8 +441,11 @@ sequenceDiagram
     participant G as Gateway
     participant I as 工作区 sessions-index
     participant W as 自托管 Web
+    participant E as 独立 Codex 进程
     C-->>G: 原生目录、运行状态与回合事件
-    G-->>I: 主机范围的运行状态更新信号
+    E->>E: 持有界定会话所有权的写锁并持久化回合
+    G->>E: 经 SSH worker 只读核对回合及写者
+    G-->>I: 当前主机的活动变化
     I->>G: 读取工作区的原生会话状态及等待标志
     I-->>W: 按 Thread 附加活动和等待提示
     G-->>W: 目录查询及可恢复的回合事件
@@ -454,13 +461,14 @@ sequenceDiagram
 | 验收 | 场景 | 断言 |
 | --- | --- | --- |
 | SH-SIDEBAR-RUNTIME | 在桌面与手机查看正在运行的会话和另一个项目的未打开会话；分别等待审批与输入，再恢复并完成；刷新页面 | 两条实际任务行独立更新转圈与等待提示；背景会话无需打开；只由原生活跃时间和稳定决胜字段决定「最近更新」顺序 |
+| SH-SIDEBAR-EXTERNAL | 原生桌面进程和 Gateway App Server 共用本机历史。由独立进程启动后台或置顶任务，桌面与手机 Web 保持会话未打开，刷新页面，随后完成、中断或结束写者进程 | 原生列表返回 `notLoaded` 时，仍在执行的回合转圈。悬停与聚焦保留运行标志。终态、写者消失与主机切换清除旧标志。只有写锁或缺失写者的未结束历史均保持普通行外观。 |
 | SH-SIDEBAR-RECENCY | 同一项目中的旧会话在新会话之后发起一轮，两轮并行。较早发起的轮次继续输出，较晚发起的轮次进入等待并先完成 | 任务行按最近一轮的原生活跃时间排序，整个过程中较晚发起的轮次在上方，行上的时间与顺序一致 |
 | SH-TURN-INPUT-ORDER | 先收到答复，后补入回合首条用户消息；折叠、展开并重开；既有引导轮 | 提问在对应答复之前，过程收起时仍可见，引导位置与消息身份保留 |
 | SH-COMPOSER-CONFIG | 两条会话设置不同的模式、模型及档位；切换、刷新、新建；远端进程重启或配置拒绝 | 每条会话恢复已确认的输入选择；同一作用域的全新草稿继承最近选择；下一轮重新提交选定的原生执行配置 |
 
 这些行为经自托管 Web 的 replayable 适配器交付。桌面和手机浏览器都使用同一原生 Thread 和顺序；ZCode Desktop 的 continuous 链路继续由窗口 Host 和 ZCode CLI 交付。
 
-隔离协议验收运行 `node selfhost/tests/sidebar-conversation-state.mjs` 和 `node selfhost/tests/workspace-services.mjs`。浏览器中的侧栏运行标志、等待提示、消息顺序和折叠由 SH-TURN-WORK 一起验证。
+隔离协议验收运行 `node selfhost/tests/sidebar-conversation-state.mjs` 和 `node selfhost/tests/workspace-services.mjs`。浏览器中的侧栏运行标志、等待提示、消息顺序和折叠由 SH-TURN-WORK 一起验证。独立进程的运行和退出使用真实 Codex CLI 执行 `node selfhost/tests/external-thread-activity.mjs`。
 
 ## 输入图片和历史预览
 

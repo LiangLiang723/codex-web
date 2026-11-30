@@ -5725,13 +5725,17 @@ nodes:
   - id: "capability.selfhost-codex-continuity"
     kind: "capability"
     label: "Native Codex projects, history and first-turn titles through the SSH gateway"
-    aliases: ["Web Mac 项目归属", "active writer", "Codex 自动命名", "SSH 模型重连", "思考摘要", "会话活动明细"]
+    aliases: ["Web Mac 项目归属", "active writer", "Codex 自动命名", "SSH 模型重连", "思考摘要", "会话活动明细", "独立 Codex 会话转圈"]
     docs: ["specs/selfhost-codex/README.md", "packages/web/src/selfhost/CONTRACT.md"]
     codeSeeds:
       - symbol: "refreshProjects"
         file: "selfhost/gateway/overlay/utils/selfhost-projects.ts"
       - symbol: "watchFirstTitle"
         file: "selfhost/gateway/overlay/utils/selfhost-thread-title.ts"
+      - symbol: "externalThreadActivity"
+        file: "selfhost/gateway/overlay/utils/selfhost-thread-activity.ts"
+      - symbol: "readExternalThreadActivity"
+        file: "selfhost/worker/thread-activity.ts"
       - symbol: "SessionBridge"
         file: "packages/web/src/selfhost/sessionBridge.ts"
       - symbol: "SessionSubscriptions"
@@ -5740,6 +5744,7 @@ nodes:
         file: "packages/web/src/selfhost/threadProjection.ts"
     invariants:
       - "The selected Codex host owns threads, writers and saved names. The browser projects the current host catalog and replayable history."
+      - "When the Gateway App Server reports notLoaded, sidebar activity for a paginated thread requires both a live native writer and a matching unfinished turn."
       - "After a writer conflict the Gateway checks the saved conversation file version through App Server and refreshes persisted timeline pages when that version changes."
       - "Native reasoning titles and durations derive from App Server items. Command details retain the order and identity of the native timeline."
       - "Title sampling runs after the accepted first turn completes. The native name is reread before an automatic write."
@@ -5882,7 +5887,7 @@ edges:
     to: "surface.project-task-list"
     type: "projects-to"
     rank: "must-inspect"
-    condition: "Self-hosted project and conversation metadata enter the shared sidebar through openWorkspace."
+    condition: "Self-hosted projects and conversation metadata enter the shared sidebar through openWorkspace. Gateway host notifications refresh the sessions index for native and independently executed turns."
   - from: "capability.archive-permanent-deletion"
     to: "surface.archive-management"
     type: "implemented-in"

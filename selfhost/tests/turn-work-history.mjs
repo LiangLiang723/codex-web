@@ -29,6 +29,7 @@ const backgroundThread = {
   id: "sidebar-background",
   cwd: "/sidebar-background-fixture",
   name: "后台任务",
+  pinned: true,
 };
 const running = { type: "active", activeFlags: [] };
 const host = {
@@ -160,11 +161,13 @@ async function verifyInputBeforeAnswer(page) {
 async function verify(page, origin, touch) {
   let finished = false;
   let status = running;
-  let backgroundStatus = { type: "idle" };
+  let backgroundStatus = { type: "notLoaded" };
+  let externalRunning = false;
   let peerUpdatedAt = startedAt + 30;
   let eventId = 0;
   let publish;
   let publishRuntime;
+  let publishExternalActivity;
   const nativeControls = { queue: false, compact: false, fork: true, queued: [] };
   await page.addInitScript(
     (theme) => {
@@ -186,7 +189,7 @@ async function verify(page, origin, touch) {
       { ...projectPeer, status: running, updatedAt: peerUpdatedAt },
     ];
     if (url.searchParams.get("limit") !== "25") {
-      rows.push({ ...backgroundThread, status: backgroundStatus });
+      rows.push({ ...backgroundThread, status: backgroundStatus, externalRunning });
     }
     const responses = {
       "/api/auth/me": { user: { username: "fixture", avatar: null } },
@@ -221,6 +224,8 @@ async function verify(page, origin, touch) {
     return route.fulfill({ json: responses[url.pathname] ?? { value: [] } });
   });
   await page.routeWebSocket("**/api/realtime", (socket) => {
+    publishExternalActivity = () =>
+      socket.send(JSON.stringify({ type: "thread.externalActivity.changed", hostId }));
     publishRuntime = (status) =>
       socket.send(
         JSON.stringify({
@@ -296,6 +301,25 @@ async function verify(page, origin, touch) {
   const backgroundSpinner = background.locator(".animate-spin .lucide-loader-circle");
   const backgroundApproval = background.getByText("等待确认", { exact: true });
   await background.waitFor();
+  await backgroundSpinner.waitFor({ state: "hidden" });
+
+  // Gateway 的 App Server 看不到原生桌面线程。这一行通过主机侧只读结果更新，且无需打开。
+  externalRunning = true;
+  publishExternalActivity();
+  await backgroundSpinner.waitFor();
+  if (!touch) {
+    await background.hover();
+    await backgroundSpinner.waitFor();
+    await background.getByRole("button", { name: "取消置顶任务", exact: true }).waitFor();
+    await page.mouse.move(0, 0);
+    await background.focus();
+    await backgroundSpinner.waitFor();
+    await task.focus();
+  }
+  externalRunning = false;
+  publishExternalActivity();
+  await backgroundSpinner.waitFor({ state: "hidden" });
+
   backgroundStatus = running;
   publishRuntime("running");
   await backgroundSpinner.waitFor();
@@ -351,10 +375,17 @@ async function verify(page, origin, touch) {
   assert.deepEqual(await projectOrder(), [thread.id, projectPeer.id]);
   if (touch) await task.tap();
 
+  backgroundStatus = { type: "notLoaded" };
+  externalRunning = true;
   await page.reload();
   await verifyFold(page, completed, answer.text, progress, "已工作 17 分 46 秒", touch);
   await verifyInputBeforeAnswer(page);
   assert.equal(await page.locator("html.theme-" + (touch ? "zai-light" : "zai-dark")).count(), 1);
+  if (touch) await page.getByRole("button", { name: "返回任务首页", exact: true }).tap();
+  await backgroundSpinner.waitFor();
+  externalRunning = false;
+  publishExternalActivity();
+  await backgroundSpinner.waitFor({ state: "hidden" });
 }
 
 const target = process.env.SELFHOST_TURN_WORK_TEST_URL;

@@ -23,7 +23,7 @@ import {
 import { projectNativeSubagents } from "./nativeSubagents.js";
 import { loadTurnFileSummaries, markTurnFilesReverted } from "./turnFileChanges.js";
 import { applyNativeInteractionEvent } from "./nativeInteractions.js";
-import { nativeThreadRecency } from "./taskCatalog.js";
+import { nativeThreadIsRunning, nativeThreadRecency } from "./taskCatalog.js";
 
 type Subscription = {
   kind: "conversation" | "index" | "config";
@@ -93,8 +93,14 @@ export class SessionSubscriptions {
           }
           this.applyEvent(sub, event);
         }
-      } else if (msg.type === "thread.runtime.updated" && num(rec(msg.update).hostId) === this.hostId) {
-        // 未打开的会话没有 thread.event。主机广播触发索引重读，由原生列表提供等待标志。
+      } else if (
+        (msg.type === "thread.runtime.updated" && num(rec(msg.update).hostId) === this.hostId) ||
+        (msg.type === "thread.externalActivity.changed" && msg.hostId === this.hostId) ||
+        (msg.type === "host.lifecycle" &&
+          rec(msg.event).hostId === this.hostId &&
+          rec(msg.event).status === "connected")
+      ) {
+        // 后台会话沿用主机范围的索引补读。独立进程的活动不会进入当前 App Server 的回合流。
         this.refreshIndex();
       } else if (msg.type === "thread.history.changed" && msg.hostId === this.hostId) {
         const epoch = str(msg.eventEpoch);
@@ -311,7 +317,7 @@ export class SessionSubscriptions {
           workspaceId: this.cwd,
           title: threadName(t),
           phase:
-            status.type === "active"
+            nativeThreadIsRunning(t)
               ? "running"
               : status.type === "systemError"
                 ? "error"

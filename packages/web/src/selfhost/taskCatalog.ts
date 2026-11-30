@@ -27,6 +27,11 @@ export function nativeThreadRecency(thread: Message): number {
   return timeMs(thread.recencyAt ?? thread.createdAt ?? thread.updatedAt);
 }
 
+export function nativeThreadIsRunning(thread: Message) {
+  const status = rec(thread.status).type;
+  return status === "active" || (status === "notLoaded" && thread.externalRunning === true);
+}
+
 export class NativeThreadCatalog {
   private readonly scans = new Map<string, Promise<Message[]>>();
   private readonly pages = new Map<string, Promise<z.infer<typeof pageSchema>>>();
@@ -111,7 +116,7 @@ export class NativeThreadCatalog {
       updatedAt: nativeThreadRecency(t),
       mode: "build",
       provider: "glm",
-      status: rec(t.status).type === "active" ? "running" : "completed",
+      status: nativeThreadIsRunning(t) ? "running" : "completed",
       unreadAt: typeof t.unreadAt === "number" ? t.unreadAt : undefined,
       archived: t.archived === true,
       pinned: t.pinned === true,
@@ -182,12 +187,12 @@ export class NativeThreadCatalog {
           (kind !== "pinned" || t.pinned === true) &&
           (kind !== "unread" || typeof t.unreadAt === "number") &&
           ((kind !== "active" && method !== "listActiveTaskIds") ||
-            rec(t.status).type === "active"),
+            nativeThreadIsRunning(t)),
       )
       .map((t) => ({
         ...this.meta(t),
         sourceAvailability: "online",
-        liveStatus: rec(t.status).type === "active" ? "running" : "idle",
+        liveStatus: nativeThreadIsRunning(t) ? "running" : "idle",
       }))
       .sort((a, b) => b[sortKey] - a[sortKey] || a.taskId.localeCompare(b.taskId));
     if (method !== "listTaskList")

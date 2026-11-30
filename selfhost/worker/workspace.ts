@@ -2,6 +2,7 @@ import { projects } from "./projects.js";
 import { workflows } from "./workflows.js";
 import { userInstructions } from "./user-instructions.js";
 import { turnFileRewind } from "./turn-file-rewind.js";
+import { readExternalThreadActivity } from "./thread-activity.js";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { homedir, platform } from "node:os";
@@ -23,6 +24,7 @@ const services = new Map<string, object>([
   ["user-instructions", userInstructions],
   ["projects", projects],
   ["turn-file-rewind", turnFileRewind],
+  ["thread-activity", { read: readExternalThreadActivity }],
   [
     "system",
     {

@@ -13,6 +13,7 @@ import {
   Smartphone,
 } from "lucide-react";
 import { isCronTask, isOffPeakTask, type ZCodeTaskMeta } from "@zcode/shared";
+import { selfHostedBuild } from "@zcode/shared/runtimeEnv";
 import {
   TID_TASK_ARCHIVE,
   TID_TASK_ITEM,
@@ -420,6 +421,9 @@ export const MemoTaskItem = memo(function TaskListItem({
     () => deriveTaskLeadingIndicator(task, taskActivity),
     [task, taskActivity],
   );
+  // 自托管的运行状态需要持续可见，悬停、置顶和手机提示原来共用同一图标位置。
+  const preserveRunningIndicator = selfHostedBuild && leadingIndicator === "loading";
+  const showMobileActivityMark = isMobileActive && !preserveRunningIndicator;
   const isTaskCron = isCronTask(task);
   // 月亮身份改为持久 meta 标记判断；off-peak store 反查在任务被删除后会丢失
   // 会话溯源，且让每一行多背一个全局 store 订阅。
@@ -568,13 +572,6 @@ export const MemoTaskItem = memo(function TaskListItem({
         <ListTree className="size-3.5" />
       </TaskRowActionButton>
     ) : null;
-  const taskActionGroupNode =
-    fileTreeActionNode || archiveActionNode ? (
-      <span data-task-row-actions="true" className="flex shrink-0 items-center gap-0.5">
-        {fileTreeActionNode}
-        {archiveActionNode}
-      </span>
-    ) : null;
   const pinActionButton = (
     <Button
       type="button"
@@ -596,8 +593,28 @@ export const MemoTaskItem = memo(function TaskListItem({
   );
   // hover:none 只让右侧 task actions 常驻；如果也用它接管 leading 槽，
   // 触屏端的错误、未读和 loading 状态会被 Pin 永久替换。
-  const shouldRenderPinAction =
-    showPinAction && (showPinnedState || shouldSuppressWorkspaceTaskMetadata);
+  const pinActionNode =
+    showPinAction && (showPinnedState || shouldSuppressWorkspaceTaskMetadata) ? (
+      <ControlHintTooltip
+        title={
+          workspaceActionsDisabledReason ??
+          intl.formatMessage({ id: isPinned ? "taskList.unpin" : "taskList.pin" })
+        }
+        side="top"
+        align="center"
+      >
+        {pinActionButton}
+      </ControlHintTooltip>
+    ) : null;
+  const trailingPinAction = preserveRunningIndicator ? pinActionNode : null;
+  const taskActionGroupNode =
+    trailingPinAction || fileTreeActionNode || archiveActionNode ? (
+      <span data-task-row-actions="true" className="flex shrink-0 items-center gap-0.5">
+        {trailingPinAction}
+        {fileTreeActionNode}
+        {archiveActionNode}
+      </span>
+    ) : null;
   const taskRow = (
     <li
       ref={itemRef}
@@ -658,8 +675,8 @@ export const MemoTaskItem = memo(function TaskListItem({
             "flex size-4 items-center justify-center transition-opacity",
             // SVG 自身旋转会逐帧重算样式；让现有 HTML 槽位合成旋转，保留图标与状态语义。
             leadingIndicator === "loading" && "animate-spin",
-            shouldRenderPinAction && "hidden",
-            isMobileActive && "invisible",
+            pinActionNode && !preserveRunningIndicator && "hidden",
+            showMobileActivityMark && "invisible",
           )}
         >
           {/* 无状态只保留对齐槽，不显示代表空闲的占位圆点。 */}
@@ -671,26 +688,13 @@ export const MemoTaskItem = memo(function TaskListItem({
             <LoaderCircle className="size-4 text-foreground-subtle" />
           ) : null}
         </span>
-        {shouldRenderPinAction ? (
-          <ControlHintTooltip
-            title={
-              workspaceActionsDisabledReason ??
-              intl.formatMessage({
-                id: isPinned ? "taskList.unpin" : "taskList.pin",
-              })
-            }
-            side="top"
-            align="center"
-          >
-            {pinActionButton}
-          </ControlHintTooltip>
-        ) : null}
+        {preserveRunningIndicator ? null : pinActionNode}
       </div>
 
       {variant === "timeline" ? (
         <div className="relative flex min-w-0 flex-1 flex-col gap-0.5">
           <div className="flex min-w-0 items-center gap-1.5">
-            {isMobileActive && !shouldSuppressWorkspaceTaskMetadata ? (
+            {showMobileActivityMark && !shouldSuppressWorkspaceTaskMetadata ? (
               <ControlHintTooltip
                 title={intl.formatMessage({ id: "taskList.mobileActive" })}
                 side="right"
@@ -792,7 +796,7 @@ export const MemoTaskItem = memo(function TaskListItem({
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="flex min-w-0 items-center gap-2">
             <div className="relative min-w-0 flex h-6 flex-1 flex-wrap items-center gap-1.5">
-              {isMobileActive && !shouldSuppressWorkspaceTaskMetadata ? (
+              {showMobileActivityMark && !shouldSuppressWorkspaceTaskMetadata ? (
                 <ControlHintTooltip
                   title={intl.formatMessage({ id: "taskList.mobileActive" })}
                   side="right"
