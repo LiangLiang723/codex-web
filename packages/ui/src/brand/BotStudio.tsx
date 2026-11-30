@@ -22,7 +22,7 @@ const swatches = [
 
 const option = "rounded-lg border border-border text-ui-sm transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring aria-pressed:border-brand aria-pressed:bg-accent";
 
-export function BotStudio({ preferences, onChange, locale, format }: BotStudioProps) {
+export function BotStudio({ preferences, scrollRoot, onChange, locale, format }: BotStudioProps) {
   const profile = useBotAnatomy();
   const [gallery, setGallery] = useState(false);
   const [poke, setPoke] = useState(0);
@@ -54,7 +54,13 @@ export function BotStudio({ preferences, onChange, locale, format }: BotStudioPr
       </div>
 
       {gallery && profile ? (
-        <BotStateGallery profile={profile} locale={locale} preferences={preferences} format={format} />
+        <BotStateGallery
+          profile={profile}
+          locale={locale}
+          preferences={preferences}
+          scrollRoot={scrollRoot}
+          format={format}
+        />
       ) : (
         <div className="grid gap-5 lg:grid-cols-[minmax(11rem,0.8fr)_minmax(0,1.4fr)]">
           <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-border bg-background-alt p-4">

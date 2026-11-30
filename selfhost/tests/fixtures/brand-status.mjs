@@ -251,16 +251,33 @@ export async function verifyBotStatus(page, pet, emit) {
 async function verifyStartup(page, origin, reducedMotion) {
   await page.emulateMedia({ reducedMotion });
   const app = Promise.withResolvers();
+  const account = Promise.withResolvers();
+  const retry = Promise.withResolvers();
+  let accountReads = 0;
+  await page.addInitScript(() => localStorage.setItem("selfhost.auth", "startup-test-fixture"));
   await page.route(/\/assets\/index-[^/]+\.js$/, async (route) => {
     await app.promise;
     await route.continue();
   });
-  let anatomy;
+  await page.route("**/api/selfhost/browser-state", async (route) => {
+    if (accountReads++ === 0) {
+      await account.promise;
+      return route.fulfill({ status: 503, json: { error: "Fixture startup failure" } });
+    }
+    await retry.promise;
+    return route.fulfill({ json: {} });
+  });
+  await page.route("**/api/auth/me", (route) =>
+    route.fulfill({ json: { user: { username: "startup-test-fixture", avatar: null } } }),
+  );
+  await page.route("**/api/selfhost/shares", (route) =>
+    route.fulfill({ json: { title: "Startup fixture", history: [] } }),
+  );
   try {
-    await page.goto(origin, { waitUntil: "commit" });
-    const splash = page.locator(".zcode-boot-loading");
+    await page.goto(new URL("/?share=startup-fixture", origin).href, { waitUntil: "commit" });
+    const splash = page.locator("#zcode-boot-screen");
     await splash.waitFor();
-    anatomy = (await page.locator('meta[name="codex-bot-anatomy"]').count()) === 1;
+    const anatomy = (await page.locator('meta[name="codex-bot-anatomy"]').count()) === 1;
     if (anatomy) {
       const mark = splash.locator('[data-bot-engine="anatomy"]');
       await mark.waitFor();
@@ -285,10 +302,32 @@ async function verifyStartup(page, origin, reducedMotion) {
       return samples.size;
     }, reducedMotion === "reduce");
     assert.equal(frames > 1, reducedMotion === "no-preference", "The initial splash follows motion preferences");
+    const oldSplash = await splash.elementHandle();
+
+    app.resolve();
+    const waiting = page.locator("#zcode-web-app .zcode-boot-loading");
+    await waiting.waitFor({ state: "attached" });
+    assert.equal(await waiting.locator("[data-app-logo]").count(), 0,
+      "The covered React view does not mount a second startup player");
+
+    account.resolve();
+    await splash.waitFor({ state: "detached" });
+    assert.equal(await oldSplash.evaluate((node) => Boolean(node.querySelector("svg"))), false,
+      "The removed HTML splash has released its player");
+    await page.getByTestId("selfhost-browser-state-retry").click();
+    await waiting.waitFor();
+    const mark = waiting.locator(anatomy ? '[data-app-logo][data-bot-engine="anatomy"]' : "[data-app-logo]");
+    await mark.locator("path[d]").first().waitFor({ state: "attached" });
+    if (anatomy) assert.equal(await mark.getAttribute("data-bot-motion"), "idle");
+
+    retry.resolve();
+    await page.getByRole("heading", { name: "Startup fixture" }).waitFor({ timeout: 30_000 });
+    await waiting.waitFor({ state: "detached" });
   } finally {
     app.resolve();
+    account.resolve();
+    retry.resolve();
   }
-  await page.locator(".zcode-boot-loading").waitFor({ state: "detached" });
 }
 
 export async function verifyBrowserStartup(browser, origin) {

@@ -5791,11 +5791,17 @@ nodes:
         file: "packages/ui/src/useTheme.ts"
       - symbol: "BotStudio"
         file: "packages/ui/src/brand/BotStudio.tsx"
+      - symbol: "BotStateGallery"
+        file: "packages/ui/src/brand/BotStateGallery.tsx"
+      - symbol: "removeStartupScreen"
+        file: "packages/web/src/selfhost/main.tsx"
       - symbol: "StoreProvider"
         file: "packages/ui/src/store/StoreProvider.tsx"
     invariants:
       - "The renderer preference owns visibility. Thread binding and phase determine placement and animation."
       - "Every Bot inherits the browser's current material and custom color. The resolved root theme supplies the default colors."
+      - "The self-host Web entry disposes the HTML startup player before the React loading mark can mount."
+      - "The settings scroll viewport admits gallery players. An admitted card remains mounted while its filter still shows it."
 
   - id: "capability.selfhost-codex-extensions"
     kind: "capability"

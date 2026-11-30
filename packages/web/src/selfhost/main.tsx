@@ -7,6 +7,7 @@ import {
   useLayoutEffect,
   useMemo,
   useState,
+  useSyncExternalStore,
   type FormEvent,
 } from "react";
 import { createRoot } from "react-dom/client";
@@ -42,16 +43,42 @@ const AccountSettings = lazy(() =>
   })),
 );
 
-const loadingWorkspace = (
-  <div className="zcode-boot-loading" role="status" aria-busy="true" aria-label="Loading…">
-    <span className="zcode-boot-loading__mark" aria-hidden="true">
-      <ZCodeAppLogo className="size-full" animated />
-    </span>
-  </div>
-);
+function hasStartupScreen() {
+  return document.getElementById("zcode-boot-screen") !== null;
+}
+
+function subscribeToStartupScreen(onChange: () => void) {
+  const screen = document.getElementById("zcode-boot-screen");
+  if (!screen?.parentElement) return () => {};
+
+  const observer = new MutationObserver(() => {
+    if (screen.isConnected) return;
+    observer.disconnect();
+    onChange();
+  });
+  observer.observe(screen.parentElement, { childList: true });
+  return () => observer.disconnect();
+}
+
+function LoadingWorkspace() {
+  const covered = useSyncExternalStore(subscribeToStartupScreen, hasStartupScreen);
+  return (
+    <div className="zcode-boot-loading" role="status" aria-busy="true" aria-label="Loading…">
+      <span className="zcode-boot-loading__mark" aria-hidden="true">
+        {/* HTML 壳覆盖等待页时，隐藏的标志也会初始化一套动画和材质绘制。 */}
+        {covered ? null : <ZCodeAppLogo className="size-full" animated />}
+      </span>
+    </div>
+  );
+}
+
+const loadingWorkspace = <LoadingWorkspace />;
 
 function removeStartupScreen() {
-  document.getElementById("zcode-boot-screen")?.remove();
+  const screen = document.getElementById("zcode-boot-screen");
+  if (!screen) return;
+  screen.dispatchEvent(new Event("zcode-boot-screen-dismiss"));
+  screen.remove();
 }
 
 function applyStartupTheme(storage: Storage) {

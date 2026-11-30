@@ -1,22 +1,64 @@
-import { useRef, useState } from "react";
-import type { useBotAnatomy } from "./anatomyPlayer.js";
-import { BotAvatar } from "./BotAvatar.js";
+import { useEffect, useRef, useState } from "react";
+import type { AnatomyProfile } from "./anatomyPlayer.js";
+import { AnatomyAvatar } from "./BotAvatar.js";
 import { botStateGuide } from "./botStateGuide.js";
 import type { BotStudioProps } from "./contract.js";
+
+interface GalleryView {
+  group: string;
+  started: ReadonlySet<string>;
+}
 
 export function BotStateGallery({
   profile,
   preferences,
+  scrollRoot,
   locale,
   format,
-}: Pick<BotStudioProps, "preferences" | "locale" | "format"> & {
-  profile: NonNullable<ReturnType<typeof useBotAnatomy>>;
+}: Pick<BotStudioProps, "preferences" | "scrollRoot" | "locale" | "format"> & {
+  profile: AnatomyProfile;
 }) {
-  const [group, setGroup] = useState("all");
+  const [{ group, started }, setView] = useState<GalleryView>(() => ({
+    group: "all",
+    started: new Set(),
+  }));
   const [motion, setMotion] = useState("idle");
   const [replay, setReplay] = useState(0);
   const [poke, setPoke] = useState(0);
   const stage = useRef<HTMLDivElement>(null);
+  const cards = useRef<HTMLDivElement>(null);
+  const observeCards = typeof IntersectionObserver !== "undefined";
+
+  useEffect(() => {
+    const grid = cards.current;
+    if (!observeCards || !grid) return;
+
+    let active = true;
+    // 原版播放器在判断离屏之前就画首帧。图鉴先判断卡片是否接近设置页视口。
+    const observer = new IntersectionObserver((entries) => {
+      if (!active) return;
+      const names: string[] = [];
+      for (const entry of entries) {
+        const name = entry.target.getAttribute("data-bot-state-card");
+        if (!entry.isIntersecting || !name) continue;
+        names.push(name);
+        observer.unobserve(entry.target);
+      }
+      if (names.length === 0) return;
+      setView((current) => {
+        if (current.group !== group || names.every((name) => current.started.has(name))) {
+          return current;
+        }
+        return { group, started: new Set([...current.started, ...names]) };
+      });
+    }, { root: scrollRoot?.current, rootMargin: "112px 0px" });
+    grid.querySelectorAll("[data-bot-state-card]").forEach((card) => observer.observe(card));
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
+  }, [group, observeCards, scrollRoot]);
+
   const all = profile.lifecycleGroups.flatMap((entry) => entry.states);
   const visible = group === "all"
     ? all
@@ -31,14 +73,21 @@ export function BotStateGallery({
     setMotion(name);
     setReplay((value) => value + 1);
   };
+  const selectGroup = (entry: AnatomyProfile["lifecycleGroups"][number]) => {
+    setView((current) => current.group === entry.label ? current : {
+      group: entry.label,
+      started: new Set(entry.states.filter((name) => current.started.has(name))),
+    });
+  };
   const control = "rounded-lg border border-border px-3 py-1.5 text-ui-sm hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring";
 
   return (
     <div className="space-y-4" data-testid="bot-state-gallery">
       <div ref={stage} className="grid gap-3 rounded-xl border border-border bg-background-alt p-4 sm:grid-cols-[8rem_minmax(0,1fr)]">
         <div data-testid="bot-studio-avatar" className="grid place-items-center">
-          <BotAvatar
+          <AnatomyAvatar
             key={replay}
+            profile={profile}
             motion={motion}
             shape={preferences.shape}
             renderSize={128}
@@ -90,13 +139,13 @@ export function BotStateGallery({
             data-bot-group={entry.label}
             aria-pressed={group === entry.label}
             className={`${control} aria-pressed:border-brand aria-pressed:bg-accent`}
-            onClick={() => setGroup(entry.label)}
+            onClick={() => selectGroup(entry)}
           >
             {format(`group.${entry.label}`)} {entry.states.length}
           </button>
         ))}
       </div>
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(100px,1fr))] gap-2">
+      <div ref={cards} className="grid grid-cols-[repeat(auto-fill,minmax(100px,1fr))] gap-2">
         {visible.map((name) => (
           <button
             key={name}
@@ -110,15 +159,20 @@ export function BotStateGallery({
               stage.current?.scrollIntoView({ block: "nearest" });
             }}
           >
-            <BotAvatar
-              motion={name}
-              shape={preferences.shape}
-              renderSize={96}
-              seed={`gallery-${name}`}
-              animated
-              mirrored={preferences.facing === "mirrored"}
-              className="size-14"
-            />
+            {!observeCards || started.has(name) ? (
+              <AnatomyAvatar
+                profile={profile}
+                motion={name}
+                shape={preferences.shape}
+                renderSize={96}
+                seed={`gallery-${name}`}
+                animated
+                mirrored={preferences.facing === "mirrored"}
+                className="size-14"
+              />
+            ) : (
+              <span className="block size-14 shrink-0" aria-hidden="true" />
+            )}
             <span className="max-w-full truncate text-ui-sm font-medium">{label(name)}</span>
             <code className="max-w-full truncate text-ui-xs text-foreground-subtle">{name}</code>
           </button>

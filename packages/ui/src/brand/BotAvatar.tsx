@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useRef } from "react";
-import { useBotAnatomy } from "./anatomyPlayer.js";
+import { useBotAnatomy, type AnatomyProfile } from "./anatomyPlayer.js";
 import type { BotAvatarProps } from "./contract.js";
 import { BOT_VIEW_BOX, createBotDrawing, staticBotPaths } from "./botDrawing.js";
 
@@ -9,7 +9,7 @@ export function BotAvatar(props: BotAvatarProps) {
   return <FallbackAvatar {...props} />;
 }
 
-function AnatomyAvatar({
+export function AnatomyAvatar({
   profile,
   mood = "idle",
   animated = false,
@@ -26,7 +26,7 @@ function AnatomyAvatar({
   style,
   className = "",
   ...props
-}: BotAvatarProps & { profile: NonNullable<ReturnType<typeof useBotAnatomy>> }) {
+}: BotAvatarProps & { profile: AnatomyProfile }) {
   const host = useRef<SVGGElement>(null);
   const player = useRef<ReturnType<typeof profile.createBot> | null>(null);
   const startingMotion = useEffectEvent(() => motion);

@@ -461,6 +461,7 @@ export function SettingsPage({
   const setConversationPetEnabled = useZCodeStore((state) => state.setConversationPetEnabled);
   const petPreferences = useZCodeStore((state) => state.conversationPetPreferences);
   const setPetPreferences = useZCodeStore((state) => state.setConversationPetPreferences);
+  const settingsScrollRoot = useRef<HTMLElement>(null);
   const codePreviewSettings = useZCodeStore((state) => state.codePreviewSettings);
   const setCodePreviewSettings = useZCodeStore((state) => state.setCodePreviewSettings);
   const fontSmoothingEnabled = useZCodeStore((state) => state.fontSmoothingEnabled);
@@ -1794,7 +1795,7 @@ export function SettingsPage({
                     </div>
                   </div>
                   <>
-                    <main className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
+                    <main ref={settingsScrollRoot} className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
                       <div
                         className={cn(
                           SETTINGS_FRAME_CONTENT_CLASSNAME,
@@ -2086,6 +2087,7 @@ export function SettingsPage({
                               <BotStudio
                                 locale={locale}
                                 preferences={petPreferences}
+                                scrollRoot={settingsScrollRoot}
                                 onChange={setPetPreferences}
                                 format={(key, values) =>
                                   intl.formatMessage({ id: `settings.botStudio.${key}` }, values)

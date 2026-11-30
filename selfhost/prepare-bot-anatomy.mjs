@@ -353,8 +353,8 @@ const bundle = await build({
 
       // HTML 启动壳早于 React 出现。独立加载同一模块，首帧就绪后再替换主题标志。
       const bootHost = globalThis.document?.querySelector(".zcode-boot-loading__anatomy");
-      const root = bootHost?.closest("#root");
-      if (bootHost && root) {
+      const bootScreen = bootHost?.closest("#zcode-boot-screen");
+      if (bootHost && bootScreen) {
         const mark = bootHost.parentElement;
         const media = matchMedia("(prefers-reduced-motion: reduce)");
         let player;
@@ -377,13 +377,11 @@ const bundle = await build({
             }
           });
         };
-        const observer = new MutationObserver(() => {
-          if (bootHost.isConnected) return;
-          player.destroy();
+        // 入口先同步结束 HTML 播放，等待页在启动壳移除后才创建自己的实例。
+        bootScreen.addEventListener("zcode-boot-screen-dismiss", () => {
           media.removeEventListener("change", mount);
-          observer.disconnect();
-        });
-        observer.observe(root, { childList: true });
+          player?.destroy();
+        }, { once: true });
         media.addEventListener("change", mount);
         mount();
       }

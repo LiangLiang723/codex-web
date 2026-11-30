@@ -78,11 +78,32 @@ export async function verifyMotionPreview(page, activate, materialRequests) {
   await activate(studio.getByTestId("bot-studio-gallery-tab"));
   const cards = studio.locator("[data-bot-state-card]");
   assert.equal(await cards.count(), 53);
-  if (materialRequests) await verifyPaintedBots(cards, "glass", 53);
+  const first = cards.first();
+  const last = cards.last();
+  await first.scrollIntoViewIfNeeded();
+  const firstDrawing = first.locator('[data-bot-engine="anatomy"] svg');
+  await firstDrawing.waitFor({ state: "attached" });
+  const firstPlayer = await firstDrawing.elementHandle();
+  const initialized = await cards.locator('[data-bot-engine="anatomy"] svg').count();
+  assert.equal(await last.locator('[data-bot-engine="anatomy"]').count(), 0,
+    "A card away from the initial scroll viewport has no player");
+  await last.scrollIntoViewIfNeeded();
+  await last.locator('[data-bot-engine="anatomy"] svg').waitFor({ state: "attached" });
+  assert(await firstPlayer.evaluate((node) => node.isConnected), "Scrolling keeps an initialized player");
+  console.log(`PASS initial gallery mounts (${width}px): ${initialized}/53`);
+  if (materialRequests) {
+    for (const card of await cards.all()) {
+      await card.scrollIntoViewIfNeeded();
+      await verifyPaintedBots(card, "glass", 1);
+    }
+    await verifyPaintedBots(cards, "glass", 53);
+  }
   await activate(studio.locator('[data-bot-group="Morphs"]'));
   assert.equal(await cards.count(), 13);
-  await verifyAnatomyMotion(cards.locator('[data-bot-motion="radar"]'));
-  await activate(studio.locator('[data-bot-state-card="radar"]'));
+  const radar = studio.locator('[data-bot-state-card="radar"]');
+  await radar.scrollIntoViewIfNeeded();
+  await verifyAnatomyMotion(radar.locator('[data-bot-motion="radar"]'));
+  await activate(radar);
   await studio.getByTestId("bot-studio-trigger").getByText(/搜索/u).waitFor();
   await verifyAnatomyMotion(preview.locator('[data-bot-motion="radar"]'));
   if (materialRequests) {

@@ -116,6 +116,7 @@ export interface ConversationPetProps {
 export interface BotStudioProps {
   locale: string;
   preferences: ConversationPetPreferences;
+  scrollRoot?: RefObject<HTMLElement | null>;
   onChange: (preferences: Partial<ConversationPetPreferences>) => void;
   format: (key: string, values?: Record<string, string | number>) => string;
 }
