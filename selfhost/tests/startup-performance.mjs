@@ -155,7 +155,7 @@ async function verifyGlassStartup(browser, base, { direct = false, hidden = fals
   const page = await browser.newPage({ viewport: { width: 1480, height: 900 }, reducedMotion: "reduce" });
   try {
     const setup = await fixture(page, base, {
-      [petPreference]: JSON.stringify({ material: "glass" }),
+      [petPreference]: JSON.stringify({ material: "glass", renderer: "live" }),
       "codex-web:conversation-pet": String(!hidden),
     });
     setup.initialCatalog.resolve();
@@ -257,6 +257,103 @@ async function verifyGlassStartup(browser, base, { direct = false, hidden = fals
   }
 }
 
+async function verifyBakedStartup(browser, base) {
+  const page = await browser.newPage({ viewport: { width: 1480, height: 900 }, reducedMotion: "reduce" });
+  try {
+    const setup = await fixture(page, base, { [petPreference]: JSON.stringify({ material: "glass" }) });
+    setup.initialCatalog.resolve();
+    const account = Promise.withResolvers();
+    await page.route("**/api/selfhost/browser-state", async (route) => {
+      if (route.request().method() === "GET") await account.promise;
+      await route.fallback();
+    });
+    const shaders = [];
+    const generatedRequests = [];
+    page.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+      if (/\/codex-bot-material-.*\.mjs$/u.test(path)) shaders.push(path);
+      if (path === "/api/selfhost/bot-assets") generatedRequests.push(path);
+    });
+    await page.addInitScript(() => {
+      localStorage.setItem("selfhost.auth", "startup-fixture");
+      window.botWebGLCalls = 0;
+      const getContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (kind, ...options) {
+        if (kind.startsWith("webgl")) {
+          window.botWebGLCalls++;
+          return null;
+        }
+        return getContext.call(this, kind, ...options);
+      };
+    });
+    await page.goto(base, { waitUntil: "domcontentloaded" });
+    const bootMark = page.locator("#zcode-boot-screen .zcode-boot-loading__mark");
+    assert.equal(await bootMark.evaluate((node) => getComputedStyle(node).opacity), "0");
+    account.resolve();
+    const pet = page.locator("[data-codex-pet]");
+    const baked = (material) => `svg[data-bot-material="${material}"][data-bot-renderer="baked-material"]`;
+    await pet.locator(baked("glass")).waitFor({ timeout: 30000 });
+    const eye = pet.locator(`${baked("glass")} [data-bot-material-eye][d]`).first();
+    const shadedLevels = await eye.evaluate(async (node) => {
+      const id = node.getAttribute("fill").slice(5, -1);
+      const image = new Image();
+      image.src = document.getElementById(id).querySelector("image").getAttribute("href");
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(image, 0, 0);
+      const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const levels = new Set();
+      for (let index = 0; index < data.length; index += 4) {
+        if (data[index + 3] > 128) levels.add(data[index] + data[index + 1] + data[index + 2]);
+      }
+      return levels.size;
+    });
+    assert(shadedLevels > 8, "Baked eyes retain shading with no WebGL2 context");
+    await page.getByTestId("task-settings-button").click();
+    await page.locator('[data-settings-section-nav="conversationPet"]').click();
+    const studio = page.getByTestId("conversation-pet-studio");
+    await studio.locator('[data-pet-renderer-option="baked-material"][aria-pressed="true"]').waitFor();
+    await studio.locator('[data-pet-material-option="fluffy"]').click();
+    await studio.locator('[data-pet-shape-option="cloud"]').click();
+    const preview = studio.getByTestId("bot-studio-avatar");
+    await preview.locator(baked("fluffy")).waitFor();
+    await studio.getByTestId("bot-studio-custom-color").fill("#c74ef3");
+    await preview.locator(`${baked("fluffy")}[data-bot-color="#c74ef3"]`).waitFor();
+    const tintedIcon = page.locator('link[data-codex-bot-favicon][href^="data:image/svg+xml"]');
+    await tintedIcon.waitFor({ state: "attached" });
+    const iconMarkup = decodeURIComponent(await tintedIcon.getAttribute("href"));
+    assert.match(iconMarkup, /id="bot-tint"/u);
+    assert.match(iconMarkup, /data:image\/webp/u);
+    assert.equal(await page.evaluate(() => window.botWebGLCalls), 0);
+    assert.deepEqual(shaders, []);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await studio.locator('[data-pet-renderer-option="baked-animation"]').click();
+    const spriteSelector = 'svg[data-bot-renderer="baked-animation"][data-bot-color="#c74ef3"]';
+    const sprite = preview.locator(spriteSelector);
+    await sprite.scrollIntoViewIfNeeded();
+    assert.match(await sprite.locator("mask image").first().getAttribute("href"), /\/animations\/cloud\/\d+\.webp$/u);
+    const frame = await sprite.getAttribute("data-bot-frame");
+    await page.waitForFunction(({ selector, first }) => {
+      const next = document.querySelector(`[data-testid="bot-studio-avatar"] ${selector}`)?.dataset.botFrame;
+      return next != null && next !== first;
+    }, { selector: spriteSelector, first: frame }, { timeout: 15000 });
+    await page.waitForFunction(async (key) => {
+      const state = await (await fetch("/api/selfhost/browser-state")).json();
+      return JSON.parse(state[key]).renderer === "baked-animation";
+    }, petPreference);
+    await page.reload();
+    await page.locator('html[data-codex-bot-renderer="baked-animation"]').waitFor({ state: "attached" });
+    assert.equal(await page.evaluate(() => window.botWebGLCalls), 0);
+    assert.deepEqual(generatedRequests, []);
+    console.log("PASS static baked textures, custom color, sprite playback and saved preference");
+  } finally {
+    await page.close();
+  }
+}
+
 let server;
 let browser;
 try {
@@ -279,6 +376,7 @@ try {
     /\/assets\/(Workbench|PrivateShare|SettingsPage|PreviewPane|IntlProvider|katex|mermaid|zh-CN|en-US|ja-JP|ru-RU|ko-KR)-/,
   );
   browser = await chromium.launch({ channel: "chrome", args: ["--proxy-server=direct://"] });
+  if (html.includes('name="codex-bot-baked"')) await verifyBakedStartup(browser, base);
   if (html.includes('name="codex-bot-anatomy"')) {
     await verifyGlassStartup(browser, base);
     await verifyGlassStartup(browser, base, { direct: true, hidden: true });

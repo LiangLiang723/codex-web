@@ -17,7 +17,9 @@ def git(*args, cwd=ROOT):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination",type=Path)
-    target=parser.parse_args().destination.resolve()
+    parser.add_argument("--bot-assets",type=Path,help="include the static asset package built on macOS")
+    args=parser.parse_args()
+    target=args.destination.resolve()
     target.parent.mkdir(parents=True,exist_ok=True)
     tree=git("write-tree").decode().strip()
     lock=json.loads(git("show",tree+":selfhost/upstreams.lock.json"))
@@ -37,6 +39,8 @@ def main():
                                 if member.isdir() and member.name.rstrip("/")==prefix.rstrip("/"):continue
                                 tar.addfile(member,source.extractfile(member) if member.isfile() else None)
                         if proc.wait():raise RuntimeError("git archive failed")
+                if args.bot_assets is not None:
+                    tar.add(args.bot_assets.resolve(strict=True), arcname="codex-web/selfhost/.bot-assets.tgz")
             output.flush()
             os.replace(temp,target)
         finally:

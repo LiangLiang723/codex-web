@@ -48,6 +48,15 @@ sh selfhost/update.sh --no-build
 
 用 `CODEX_WEB_BOT_ANATOMY=1 docker compose build` 构建带参考动画的桌宠镜像。离线构建可将固定版参考仓库检出内容打包为 `selfhost/.anatomy-reference.tgz`。详情见 [桌宠构建规格](specs/selfhost-codex/brand-and-conversation-pet.md)。
 
+预烘焙资源在 Mac 上打包。安装工作区依赖和 Chrome 后，使用固定版本的 Anatomy 检出目录生成资源包，再构建镜像。发布源码归档时，可将命令生成的 `selfhost/.bot-assets.tgz` 通过 `selfhost/export.py --bot-assets` 一起携带。
+
+```sh
+node selfhost/package-bot-assets.mjs /path/to/pinned/anatomy-checkout
+CODEX_WEB_BOT_PREBAKE=1 docker compose build
+```
+
+Mac 打包参数 `CODEX_WEB_BOT_PREBAKE_MATERIALS` 默认为 `glass,fluffy`，`CODEX_WEB_BOT_PREBAKE_RESOLUTION` 默认为 `256`。镜像构建校验并装入纹理和精灵图，启动后直接提供这些静态文件。启用后可在桌宠外观中选择渲染方式，默认使用预渲染材质。详见 [桌宠构建规格](specs/selfhost-codex/brand-and-conversation-pet.md#渲染方式与预烘焙资源)。
+
 ## 连接和切换主机
 
 在「SSH 工作区」选择「添加主机」，填写 SSH 地址和登录方式。地址支持普通主机名、Tailscale 地址，以及 `user@host`、`ssh://user@host:port` 和 `ssh -p 2222 user@host`。可在保存前按「测试连接」验证认证。指纹、密钥类型和 SOCKS5 代理在「高级选项」。「外观」支持搜索 Font Awesome 图标、设置图标颜色和上传图片。

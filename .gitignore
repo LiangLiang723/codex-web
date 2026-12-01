@@ -85,6 +85,8 @@ packages/desktop/build/generated/
 /.env
 /.selfhost/
 /selfhost/.anatomy-reference.tgz
+/selfhost/.bot-assets.tgz
+/selfhost/.bot-pack-*/
 /dist/
 /.e2e-runtime/
 

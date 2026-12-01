@@ -33,7 +33,7 @@ export function createBotMaterialLayer(svg, parent, refresh) {
   }
 
   function draw(model, skin, eyePaths) {
-    if (!skin) return hide();
+    if (!skin?.renderFrame) return hide();
     if (!observer) {
       const viewport = svg.closest("[data-codex-bot]") ?? svg;
       // 锚点过渡会缩放外接矩形。缓存动画中的宽度会让画布在放大后一直沿用低分辨率。

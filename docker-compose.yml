@@ -7,6 +7,7 @@ services:
       args:
         NPM_CONFIG_REGISTRY: ${CODEX_WEB_NPM_REGISTRY:-https://registry.npmjs.org}
         CODEX_WEB_BOT_ANATOMY: ${CODEX_WEB_BOT_ANATOMY:-0}
+        CODEX_WEB_BOT_PREBAKE: ${CODEX_WEB_BOT_PREBAKE:-0}
     restart: unless-stopped
     ports:
       - "${CODEX_WEB_BIND:-127.0.0.1}:${CODEX_WEB_PORT:-33723}:3000"

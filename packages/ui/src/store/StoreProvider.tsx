@@ -47,13 +47,15 @@ export function StoreProvider({
 function BotAppearance() {
   const color = useZCodeStore((state) => state.conversationPetPreferences.color);
   const material = useZCodeStore((state) => state.conversationPetPreferences.material);
+  const renderer = useZCodeStore((state) => state.conversationPetPreferences.renderer);
   useLayoutEffect(() => {
     // 启动壳和所有 Bot 都读取文档上的外观。偏好仍由同一个 store 保存。
     const root = document.documentElement;
     root.dataset.codexBotMaterial = material;
+    root.dataset.codexBotRenderer = renderer;
     if (color) root.style.setProperty("--codex-bot-color", color);
     else root.style.removeProperty("--codex-bot-color");
-  }, [color, material]);
+  }, [color, material, renderer]);
   return null;
 }
 

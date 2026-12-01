@@ -1,11 +1,14 @@
-const ns = "http://www.w3.org/2000/svg";
-const colorProperty = "--codex-bot-color";
+import { faviconSVG, svgNamespace as ns, texturePattern, tintFilter } from "./bot-svg-paint.mjs";
 
-export function installBotAppearance(document, materials, favicon) {
+const colorProperty = "--codex-bot-color";
+const pendingPaint = { pending: true };
+
+export function installBotAppearance(document, materials, favicon, bakedAssets) {
   const root = document.documentElement;
   const icon = document.querySelector("link[data-codex-bot-favicon]");
   const win = document.defaultView;
   const subscribers = new Set();
+  const preferenceSubscribers = new Set();
   const imports = new Map();
   const patterns = document.createElementNS(ns, "svg");
   patterns.setAttribute("width", "0");
@@ -16,29 +19,40 @@ export function installBotAppearance(document, materials, favicon) {
   const defs = patterns.appendChild(document.createElementNS(ns, "defs"));
   let patternCount = 0;
   let byTexture = new WeakMap();
+  let byUrl = new Map();
   let paints = new Map();
   let preference;
   let palette;
   let revision = 0;
   let unsubscribeReady;
+  let currentTint;
 
-  function pattern(texture) {
-    let node = byTexture.get(texture);
+  function pattern(texture, tint) {
+    const cache = typeof texture === "string" ? byUrl : byTexture;
+    let node = cache.get(texture);
     if (node) return node;
-    node = document.createElementNS(ns, "pattern");
-    node.id = `codex-bot-paint-${++patternCount}`;
-    node.setAttribute("width", "1");
-    node.setAttribute("height", "1");
-    node.setAttribute("patternContentUnits", "objectBoundingBox");
-    const image = node.appendChild(document.createElementNS(ns, "image"));
-    image.setAttribute("href", texture.toDataURL());
-    image.setAttribute("width", "1");
-    image.setAttribute("height", "1");
-    image.setAttribute("preserveAspectRatio", "none");
+    node = texturePattern(document, `codex-bot-paint-${++patternCount}`,
+      typeof texture === "string" ? texture : texture.toDataURL());
     if (!patterns.isConnected) document.body.append(patterns);
+    if (tint) {
+      currentTint ??= defs.appendChild(tintFilter(document, `${node.id}-tint`, tint));
+      node.firstElementChild.setAttribute("filter", `url(#${currentTint.id})`);
+    }
     defs.append(node);
-    byTexture.set(texture, node);
+    cache.set(texture, node);
     return node;
+  }
+
+  function makePaint(textures, renderer, color, material, renderFrame) {
+    const body = pattern(textures.body, textures.tint);
+    const eye = pattern(textures.eye);
+    return {
+      mode: material, color, renderer,
+      body: `url(#${body.id})`, eye: `url(#${eye.id})`, surface: `url(#${pattern(textures.surface, textures.tint).id})`,
+      stroke: textures.stroke, icon: textures.icon,
+      iconDefs: () => body.outerHTML + eye.outerHTML,
+      renderFrame,
+    };
   }
 
   function paintFor(outline, useSurface) {
@@ -51,22 +65,14 @@ export function installBotAppearance(document, materials, favicon) {
     try {
       const textures = getTextures(outline, color);
       if (textures) {
-        const body = pattern(useSurface ? textures.surface : textures.outline);
-        const eye = pattern(textures.eye);
-        const surface = pattern(textures.surface);
         const stroke = textures.surface.getContext("2d")
           .getImageData(textures.surface.width / 2, textures.surface.height / 2, 1, 1).data;
-        paint = {
-          mode: material,
-          color,
-          body: `url(#${body.id})`,
-          surface: `url(#${surface.id})`,
-          eye: `url(#${eye.id})`,
+        paint = makePaint({
+          body: useSurface ? textures.surface : textures.outline,
+          eye: textures.eye, surface: textures.surface,
           stroke: `rgb(${stroke[0]} ${stroke[1]} ${stroke[2]})`,
-          iconDefs: () => body.outerHTML + eye.outerHTML,
-          renderFrame: (area, eyes, view, morphing, density) =>
-            renderFrame(outline, color, area, eyes, view, useSurface || morphing, density),
-        };
+        }, "live", color, material, (area, eyes, view, morphing, density) =>
+          renderFrame(outline, color, area, eyes, view, useSurface || morphing, density));
       }
     } catch {
       // 材质模块或 WebGL2 纹理不可用时，所有入口继续显示当前纯色。
@@ -75,17 +81,43 @@ export function installBotAppearance(document, materials, favicon) {
     return paint;
   }
 
+  function bakedPaint(shape) {
+    if (!paints.has(shape)) {
+      const { color, material } = preference;
+      const request = revision;
+      const loaded = bakedAssets.material(material, shape, color)
+        .then((textures) => request === revision && textures
+          ? makePaint(textures, "baked-material", color, material)
+          : null)
+        .catch(() => null);
+      paints.set(shape, loaded);
+    }
+    return paints.get(shape);
+  }
+
+  function renderPreference(shape, outline, thumbnail, receive, waiting = true) {
+    if (preference.renderer === "live" || preference.material === "flat") {
+      receive(paintFor(outline, thumbnail));
+      return () => {};
+    }
+    if (waiting) receive(pendingPaint);
+    let active = true;
+    const request = revision;
+    void bakedPaint(shape).then((paint) => {
+      if (active && request === revision) receive(paint);
+    });
+    return () => { active = false; };
+  }
+
+  let cancelIcon;
   function updateFavicon() {
     if (!icon) return;
-    const paint = paintFor(null, false);
-    const { theme, customColor } = preference;
-    if (!paint && !customColor) {
-      icon.href = `/codex-bot-${theme}.svg?v=4`;
-      return;
-    }
-    const lenses = paint ? favicon.eyes.map((d) => `<path fill="${paint.eye}" d="${d}"/>`).join("") : "";
-    const svg = `<svg xmlns="${ns}" viewBox="10 10 44 44"><defs>${paint?.iconDefs() ?? ""}</defs><path fill="${paint?.body ?? customColor}" fill-rule="evenodd" d="${favicon.body}"/>${lenses}</svg>`;
-    icon.href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+    cancelIcon?.();
+    cancelIcon = renderPreference("sphere", null, false, (paint) => {
+      const { theme, customColor } = preference;
+      icon.href = paint?.icon ?? (!paint && !customColor ? `/codex-bot-${theme}.svg?v=4` :
+        `data:image/svg+xml,${encodeURIComponent(faviconSVG(favicon, paint, customColor))}`);
+    }, false);
   }
 
   function notify() {
@@ -96,8 +128,10 @@ export function installBotAppearance(document, materials, favicon) {
   function applyPalette(next) {
     palette = next;
     defs.replaceChildren();
+    currentTint = undefined;
     paints = new Map();
     byTexture = new WeakMap();
+    byUrl = new Map();
     notify();
   }
 
@@ -107,12 +141,16 @@ export function installBotAppearance(document, materials, favicon) {
     const theme = root.getAttribute("data-zcode-browser-theme-surface") ??
       (root.classList.contains("dark") ? "dark" : "light");
     const color = customColor ?? (theme === "dark" ? "#ffffff" : "#161616");
-    const material = root.dataset.codexBotMaterial;
+    const material = Object.hasOwn(materials, root.dataset.codexBotMaterial) ? root.dataset.codexBotMaterial : "flat";
+    const renderer = !bakedAssets || root.dataset.codexBotRenderer === "live" ? "live" :
+      root.dataset.codexBotRenderer === "baked-animation" ? "baked-animation" : "baked-material";
     if (preference?.theme === theme && preference.customColor === customColor &&
-        preference.material === material) return;
+        preference.material === material && preference.renderer === renderer) return;
 
-    const samePaint = preference?.material === material && preference?.color === color;
-    preference = { theme, material, color, customColor };
+    const samePaint = preference?.material === material && preference?.color === color &&
+      (preference.renderer === "live") === (renderer === "live");
+    preference = { theme, material, color, customColor, renderer };
+    for (const update of preferenceSubscribers) update(preference);
     if (samePaint) {
       updateFavicon();
       return;
@@ -122,7 +160,7 @@ export function installBotAppearance(document, materials, favicon) {
     unsubscribeReady = undefined;
     applyPalette(null);
 
-    if (!Object.hasOwn(materials, material)) return;
+    if (renderer !== "live" || material === "flat") return;
     const path = materials[material];
     if (!imports.has(path)) {
       imports.set(path, import(new URL(path, win.location.origin + "/").href).catch(() => null));
@@ -144,13 +182,24 @@ export function installBotAppearance(document, materials, favicon) {
 
   new win.MutationObserver(refresh).observe(root, {
     attributes: true,
-    attributeFilter: ["class", "style", "data-codex-bot-material", "data-zcode-browser-theme-surface"],
+    attributeFilter: ["class", "style", "data-codex-bot-material", "data-codex-bot-renderer", "data-zcode-browser-theme-surface"],
   });
   refresh();
-  return (outline, useSurface, receive) => {
-    const update = () => receive(paintFor(outline, useSurface));
-    subscribers.add(update);
-    update();
-    return () => subscribers.delete(update);
+  return {
+    subscribe(shape, outline, thumbnail, receive) {
+      let cancel;
+      const update = () => {
+        cancel?.();
+        cancel = renderPreference(shape, outline, thumbnail, receive);
+      };
+      subscribers.add(update);
+      update();
+      return () => { cancel(); subscribers.delete(update); };
+    },
+    subscribePreference(receive) {
+      preferenceSubscribers.add(receive);
+      receive(preference);
+      return () => preferenceSubscribers.delete(receive);
+    },
   };
 }

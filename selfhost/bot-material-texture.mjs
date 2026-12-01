@@ -29,11 +29,11 @@ function cropImage(image, left, top, width, height, density) {
   return canvas;
 }
 
-function cropMaterial(render, shape, color) {
+function cropMaterial(render, shape, color, size) {
   const { minX, minY, maxX, maxY } = shape.bounds;
   const width = maxX - minX;
   const height = maxY - minY;
-  const density = tileSize / Math.max(width, height);
+  const density = size / Math.max(width, height);
   const image = render(shape, front, { color, ink: "#151515", eyes: [] }, density);
   return cropImage(image, minX, minY, width, height, density);
 }
@@ -115,11 +115,13 @@ export function createMaterialTextures(render) {
     return volumes.get(path);
   }
 
-  function getTextures(path, color) {
-    let palette = cache.get(color);
+  function getTextures(path, color, size = tileSize, bodyOnly = false) {
+    if (bodyOnly) return { outline: cropMaterial(render, volumeFor(path ?? lensSphere), color, size) };
+    const key = `${color}:${size}`;
+    let palette = cache.get(key);
     if (!palette) {
       const sphere = volumeFor(lensSphere);
-      const outline = cropMaterial(render, sphere, color);
+      const outline = cropMaterial(render, sphere, color, size);
       if (!outline) return null;
       sphere.eyeZ = [...restEyes];
       const eye = cropEye(render, sphere, color);
@@ -127,12 +129,12 @@ export function createMaterialTextures(render) {
       const round = { outline, surface: fillSurface(outline), eye };
       palette = { round, outlines: new Map() };
       if (cache.size >= 6) cache.delete(cache.keys().next().value);
-      cache.set(color, palette);
+      cache.set(key, palette);
     }
     if (!path) return palette.round;
     const { outlines } = palette;
     if (!outlines.has(path)) {
-      const outline = cropMaterial(render, volumeFor(path), color);
+      const outline = cropMaterial(render, volumeFor(path), color, size);
       if (!outline) return palette.round;
       if (outlines.size >= 8) outlines.delete(outlines.keys().next().value);
       outlines.set(path, { ...palette.round, outline });

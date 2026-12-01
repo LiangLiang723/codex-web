@@ -23,6 +23,8 @@ export function trackMaterialRequests(page) {
 
 export async function verifyMaterialOptions(page, studio, preview, activate, requests) {
   await studio.locator(`${material("flat")}[aria-pressed="true"]`).waitFor();
+  const live = studio.locator('[data-pet-renderer-option="live"]');
+  if (await live.count()) await activate(live);
   assert.deepEqual([...requests], [], "Flat does not fetch either WebGL2 material");
   await activate(studio.locator('[data-pet-shape-option="sphere"]'));
   await preview.locator('[data-bot-shape="sphere"] svg').waitFor({ state: "attached" });

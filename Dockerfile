@@ -10,7 +10,11 @@ RUN pnpm config set --location=project --json supportedArchitectures '{"os":["cu
     pnpm --filter . --filter @zcode/web... install --frozen-lockfile --ignore-scripts --child-concurrency=1
 RUN pnpm --filter @zcode/web exec vite build --mode selfhost && node selfhost/worker/build.mjs /release/workspace.cjs
 ARG CODEX_WEB_BOT_ANATOMY=0
-RUN set -eu; if [ "$CODEX_WEB_BOT_ANATOMY" = 1 ]; then \
+ARG CODEX_WEB_BOT_PREBAKE=0
+RUN set -eu; if [ "$CODEX_WEB_BOT_PREBAKE" = 1 ] || [ -f selfhost/.bot-assets.tgz ]; then \
+      test -f selfhost/.bot-assets.tgz || { echo 'Package the bot assets on macOS first' >&2; exit 1; }; \
+      node selfhost/install-bot-assets.mjs selfhost/.bot-assets.tgz packages/web/dist; \
+    elif [ "$CODEX_WEB_BOT_ANATOMY" = 1 ]; then \
       reference=$(mktemp -d); \
       if [ -f selfhost/.anatomy-reference.tgz ]; then \
         tar --no-same-owner -xzf selfhost/.anatomy-reference.tgz -C "$reference"; \

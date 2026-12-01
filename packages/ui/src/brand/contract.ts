@@ -14,11 +14,21 @@ export const BOT_FACING_MODES = ["auto", "mirrored", "original"] as const;
 export type BotFacingMode = (typeof BOT_FACING_MODES)[number];
 export const BOT_MATERIALS = ["flat", "fluffy", "glass"] as const;
 export type BotMaterial = (typeof BOT_MATERIALS)[number];
+export const BOT_RENDERERS = ["live", "baked-material", "baked-animation"] as const;
+export type BotRenderer = (typeof BOT_RENDERERS)[number];
+
+export const BOT_COLOR_SWATCHES = [
+  ["white", "#ffffff"], ["neutral", "#161616"], ["brown", "#9c6b45"],
+  ["red", "#f62f51"], ["orange", "#ff7208"], ["yellow", "#ffa000"], ["green", "#36c56e"],
+  ["teal", "#2ebaaa"], ["blue", "#3289ff"], ["purple", "#9559ee"], ["pink", "#f739aa"],
+  ["gray", "#868888"],
+] as const;
 
 export interface ConversationPetPreferences {
   shape: BotShape;
   color: string | null;
   material: BotMaterial;
+  renderer: BotRenderer;
   size: keyof typeof BOT_SIZES;
   followPointer: boolean;
   idleMotion: boolean;
@@ -33,6 +43,7 @@ export const DEFAULT_PET_PREFERENCES: ConversationPetPreferences = {
   shape: "sphere",
   color: null,
   material: "flat",
+  renderer: "baked-material",
   size: "regular",
   followPointer: true,
   idleMotion: true,
@@ -53,6 +64,9 @@ export function normalizePetPreferences(value: unknown): ConversationPetPreferen
       ? saved.color.toLowerCase()
       : null,
     material: saved.material === "fluffy" || saved.material === "glass" ? saved.material : "flat",
+    renderer: saved.renderer && BOT_RENDERERS.includes(saved.renderer)
+      ? saved.renderer
+      : DEFAULT_PET_PREFERENCES.renderer,
     size: saved.size && Object.hasOwn(BOT_SIZES, saved.size) ? saved.size : "regular",
     followPointer: saved.followPointer !== false,
     idleMotion: saved.idleMotion !== false,

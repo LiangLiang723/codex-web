@@ -14,6 +14,7 @@ export interface AnatomyProfile {
   states: Record<string, { clips: string[]; face?: string; morph?: string; next?: string; holdSeconds?: number }>;
   stateDurations?: Readonly<Record<string, number>>;
   materials?: Readonly<Record<Exclude<BotMaterial, "flat">, string>>;
+  hasBakedAssets?: boolean;
   createBot: (
     container: SVGElement,
     options: {
@@ -46,7 +47,11 @@ function loadAnatomy() {
       loaded = module;
       return module;
     })
-    .catch(() => null);
+    .catch(() => {
+      // 预烘焙构建在播放器加载期间隐藏纯色标志。请求失败后放行备用图形。
+      document.documentElement.dataset.codexBotAnatomyUnavailable = "";
+      return null;
+    });
   return pending;
 }
 

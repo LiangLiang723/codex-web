@@ -47,6 +47,8 @@ const stateDurations = Object.fromEntries(
     return [name, Math.round(duration * 1_000)];
   }),
 );
+const bakedDurations = { ...stateDurations,
+  ...Object.fromEntries(clips.map((name) => [`clip:${name}`, Math.round(clipDurations.get(name) * 1000)])) };
 assert.equal(new Set(clips).size, 28);
 assert.equal(Object.keys(recipes.states).length, 53);
 assert(index.includes("<head>") && !index.includes('name="codex-bot-anatomy"'));
@@ -230,6 +232,17 @@ adapt("function createRenderer(doc, uid, S, G)", "function createRenderer(doc, u
 adapt('const eyesP = mk("path", {}, headG);', 'const eyesP = mk("path", {}, headG);\n  const live = createMaterialLayer?.(svg, headG, redraw);');
 adapt("renderer = createRenderer(doc, uid, size, G);", "renderer = createRenderer(doc, uid, size, G, opts.createMaterialLayer, redraw);");
 adapt("return { svg, render };", "return { svg, render, materialFps: () => live?.fps(), dispose: () => live?.dispose() };");
+adapt("let rafId = 0, lastT = 0, running = !1, inView = !0, io = null;",
+  "let rafId = 0, lastT = 0, running = !1, inView = !0, io = null, rasterPlayback = false;");
+adapt("if (running || !inView || destroyed || !ready || isStatic || frozenAt != null) return;",
+  "if (running || !inView || destroyed || !ready || isStatic || frozenAt != null || rasterPlayback) return;");
+adapt("get el() { return renderer?.svg ?? null; },", `get el() { return renderer?.svg ?? null; },
+    setRasterPlayback: whenReady(active => {
+      rasterPlayback = active;
+      renderer.svg.style.display = active ? "none" : "";
+      if (active) stopLoop();
+      else { renderFrame(); wake(); }
+    }),`);
 adapt(
   'if (now - lastT < frameDur - 1) { rafId = win.requestAnimationFrame(tick); return; }',
   `// 体积着色随 Anatomy 的时钟绘制，给玻璃光线步进留出每帧预算。
@@ -255,6 +268,8 @@ adapt(
   const render = (model, skin) => {
     setA(svg, "data-bot-material", skin?.mode ?? null);
     setA(svg, "data-bot-color", skin?.color ?? null);
+    setA(svg, "data-bot-renderer", skin?.renderer ?? null);
+    setA(svg, "opacity", skin?.pending ? 0 : null);
     const compositeMaterial = (eyePaths, clipId) => {
       const painted = live?.draw(model, skin, eyePaths);
       setA(bodyP, "visibility", painted ? "hidden" : null);
@@ -323,6 +338,8 @@ const bundle = await build({
       import { createGrokBot } from "./grok-player.js";
       import { installBotAppearance } from ${JSON.stringify(fileURLToPath(new URL("bot-appearance.mjs", import.meta.url)))};
       import { createBotMaterialLayer } from ${JSON.stringify(fileURLToPath(new URL("bot-live-material.mjs", import.meta.url)))};
+      import { createBakedAssets } from ${JSON.stringify(fileURLToPath(new URL("bot-baked-assets.mjs", import.meta.url)))};
+      import { withBakedAnimation } from ${JSON.stringify(fileURLToPath(new URL("bot-baked-animation.mjs", import.meta.url)))};
       const data = ${JSON.stringify(recipes)};
       const outlines = ${JSON.stringify(outlines)};
       export const clips = ${JSON.stringify(clips)};
@@ -330,25 +347,35 @@ const bundle = await build({
       export const shapes = data.shapes.names;
       export const states = { ...data.states };
       export const stateDurations = ${JSON.stringify(stateDurations)};
+      export const bakedDurations = ${JSON.stringify(bakedDurations)};
       export const materials = ${JSON.stringify(materials)};
       export const materialOutline = (shape) => {
         const points = outlines[shape]?.points;
         return points ? "M" + points.map(([x, y]) => [50 + x * 32, 50 + y * 32].join(" ")).join("L") + "Z" : null;
       };
       Object.assign(data.states, ${JSON.stringify(previewStates)});
-      const subscribe = globalThis.document && installBotAppearance(document, materials, {
+      export const favicon = {
         body: ${JSON.stringify(model.bodyD)}, eyes: ${JSON.stringify(faviconEyes)},
+      };
+      const bakedAssets = globalThis.document && createBakedAssets(document);
+      export const hasBakedAssets = !!bakedAssets;
+      const appearance = globalThis.document && installBotAppearance(document, materials, favicon, bakedAssets);
+      export const createBakeBot = (host, options, skin) => createGrokBot(host, {
+        ...options, data, outline: outlines[options.shape], bindAppearance: receive => receive(skin),
       });
       export const createBot = (host, options = {}) => {
         const shape = options.shape ?? "sphere";
         // 正面造型选项共用体积，以 Anatomy 的轮廓投影各自的形状。
         const useSurface = options.frontFacing && shape !== "sphere";
         const outline = useSurface ? null : materialOutline(shape);
-        return createGrokBot(host, {
+        const player = createGrokBot(host, {
           ...options, data, outline: outlines[shape],
           createMaterialLayer: createBotMaterialLayer,
-          bindAppearance: receive => subscribe?.(outline, useSurface, receive),
+          bindAppearance: receive => appearance?.subscribe(shape, outline, useSurface, receive),
         });
+        return bakedAssets && !options.staticMode && !options.reducedMotion && options.frozenAt == null
+          ? withBakedAnimation(player, host, { ...options, shape }, appearance, bakedAssets, bakedDurations)
+          : player;
       };
 
       // HTML 启动壳早于 React 出现。独立加载同一模块，首帧就绪后再替换主题标志。
@@ -358,7 +385,10 @@ const bundle = await build({
         const mark = bootHost.parentElement;
         const media = matchMedia("(prefers-reduced-motion: reduce)");
         let player;
+        let appearanceObserver;
         const mount = () => {
+          if (hasBakedAssets && !document.documentElement.hasAttribute("data-codex-bot-material")) return;
+          appearanceObserver?.disconnect();
           player?.destroy();
           const next = createBot(bootHost, {
             size: 72,
@@ -380,9 +410,16 @@ const bundle = await build({
         // 入口先同步结束 HTML 播放，等待页在启动壳移除后才创建自己的实例。
         bootScreen.addEventListener("zcode-boot-screen-dismiss", () => {
           media.removeEventListener("change", mount);
+          appearanceObserver?.disconnect();
           player?.destroy();
         }, { once: true });
         media.addEventListener("change", mount);
+        if (hasBakedAssets) {
+          appearanceObserver = new MutationObserver(mount);
+          appearanceObserver.observe(document.documentElement, {
+            attributes: true, attributeFilter: ["data-codex-bot-material"],
+          });
+        }
         mount();
       }
     `,

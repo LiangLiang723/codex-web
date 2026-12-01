@@ -4,21 +4,16 @@ import { BotAvatar } from "./BotAvatar.js";
 import { BotStateGallery } from "./BotStateGallery.js";
 import { chineseShapeNames } from "./botStateGuide.js";
 import {
+  BOT_COLOR_SWATCHES,
   BOT_FACING_MODES,
   BOT_MATERIALS,
   BOT_PERSONALITIES,
+  BOT_RENDERERS,
   BOT_SIZES,
   DEFAULT_PET_PREFERENCES,
   type BotShape,
   type BotStudioProps,
 } from "./contract.js";
-
-const swatches = [
-  ["white", "#ffffff"], ["neutral", "#161616"], ["brown", "#9c6b45"],
-  ["red", "#f62f51"], ["orange", "#ff7208"], ["yellow", "#ffa000"], ["green", "#36c56e"],
-  ["teal", "#2ebaaa"], ["blue", "#3289ff"], ["purple", "#9559ee"], ["pink", "#f739aa"],
-  ["gray", "#868888"],
-] as const;
 
 const option = "rounded-lg border border-border text-ui-sm transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring aria-pressed:border-brand aria-pressed:bg-accent";
 
@@ -132,6 +127,28 @@ export function BotStudio({ preferences, scrollRoot, onChange, locale, format }:
                 </div>
               </fieldset>
             ) : null}
+            {profile?.hasBakedAssets ? (
+              <fieldset>
+                <legend className="mb-2 text-ui-sm font-medium">{format("renderer")}</legend>
+                <div className="flex flex-wrap gap-2">
+                  {BOT_RENDERERS.map((renderer) => (
+                    <button
+                      key={renderer}
+                      type="button"
+                      data-pet-renderer-option={renderer}
+                      aria-pressed={renderer === preferences.renderer}
+                      onClick={() => onChange({ renderer })}
+                      className={`${option} px-3 py-1.5`}
+                    >
+                      {format(`renderer.${renderer}`)}
+                    </button>
+                  ))}
+                </div>
+                <p className="mt-2 text-ui-caption text-foreground-subtle">
+                  {format(`rendererDescription.${preferences.renderer}`)}
+                </p>
+              </fieldset>
+            ) : null}
             <fieldset>
               <legend className="mb-2 text-ui-sm font-medium">{format("color")}</legend>
               <div className="flex flex-wrap items-center gap-2">
@@ -144,7 +161,7 @@ export function BotStudio({ preferences, scrollRoot, onChange, locale, format }:
                 >
                   {format("autoColor")}
                 </button>
-                {swatches.map(([name, value]) => (
+                {BOT_COLOR_SWATCHES.map(([name, value]) => (
                   <button
                     key={name}
                     type="button"

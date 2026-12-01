@@ -43,3 +43,4 @@ ssh-keys
 **/__pycache__
 packages/web/dist
 !selfhost/gateway/package-lock.json
+selfhost/.bot-pack-*
