@@ -7,8 +7,7 @@ import { EdgeIndex } from '../../distance.ts';
 import { edgeBands } from '../../path.ts';
 import type { EyeMark, SurfaceEye, ViewBasis } from '../../render.ts';
 import type { Volume, VolumePart } from '../../volume.ts';
-import { requestFrame } from '../clock.ts';
-import { invalidateMaterialCache } from '../paint.ts';
+import { materialContext } from '../materials/context.ts';
 import { halfDepth, type Capsule, type MaterialShape } from '../materials/shape.ts';
 import { SOCKET_TILE, exposedHeight, socketKey, socketRegion, socketTile } from '../materials/socket.ts';
 import { fragmentShader, vertexShader } from './shaders.ts';
@@ -382,7 +381,7 @@ function colorReader(): (color: string) => Rgb {
 
 type Renderer = (shape: GlassShape, view: ViewBasis, look: GlassLook, scale: number) => GlassImage | null;
 
-function createRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext, program: WebGLProgram): Renderer {
+function createRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext, program: WebGLProgram, signal: AbortSignal): Renderer {
   gl.useProgram(program);
   const uniform = (name: string) => gl.getUniformLocation(program, name);
   const u = {
@@ -489,7 +488,7 @@ function createRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext, p
     }
     if (!sweepPending) {
       sweepPending = true;
-      setTimeout(() => { sweepPending = false; sweep(); }, IDLE_MS);
+      setTimeout(() => { sweepPending = false; if (!signal.aborted) sweep(); }, IDLE_MS);
     }
   };
 
@@ -620,75 +619,17 @@ function createRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext, p
   };
 }
 
-interface GlassState {
-  gl: WebGL2RenderingContext;
-  renderer: Renderer | null;
-}
+const context = materialContext<Renderer>(MIN_PIXELS, false, async (canvas, gl, signal) => {
+  const parallel = gl.getExtension('KHR_parallel_shader_compile');
+  // 只有完成状态可非阻塞查询。保留 Windows 首屏保护，页面恢复时可在原上下文重新检查。
+  if (!parallel) return null;
+  const program = await link(gl, parallel.COMPLETION_STATUS_KHR, signal);
+  return program && !signal.aborted && !gl.isContextLost() ? createRenderer(canvas, gl, program, signal) : null;
+}, (error) => console.warn('open-bot-avatar: glass is unavailable, drawing flat', error));
 
-let glassState: GlassState | null | undefined;
-const readyListeners = new Set<(ready: boolean) => void>();
-
-function publishRenderer(state: GlassState, next: Renderer | null) {
-  if (state.renderer === next) return;
-  state.renderer = next;
-  invalidateMaterialCache();
-  requestFrame();
-  for (const listener of readyListeners) listener(next !== null);
-}
-
-function warnUnavailable(error: unknown) {
-  console.warn('open-bot-avatar: glass is unavailable, drawing flat', error);
-}
-
-function startGlass() {
-  if (glassState !== undefined) return;
-  glassState = null;
-  try {
-    const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = MIN_PIXELS;
-    const gl = canvas.getContext('webgl2', { alpha: true, antialias: false, premultipliedAlpha: true, preserveDrawingBuffer: false });
-    if (!gl) return;
-
-    const state: GlassState = { gl, renderer: null };
-    let linking: AbortController | undefined;
-    const initialize = async () => {
-      try {
-        const parallel = state.gl.getExtension('KHR_parallel_shader_compile');
-        // D3D11 的 HLSL 编译可能长时间未完成。缺少非阻塞查询时继续显示纯色。
-        if (!parallel) return;
-
-        // 上下文丢失时清除可用的渲染器，保留同一个 WebGL 上下文等待恢复事件。
-        glassState = state;
-        linking = new AbortController();
-        const { signal } = linking;
-        const program = await link(state.gl, parallel.COMPLETION_STATUS_KHR, signal);
-        if (program && !signal.aborted && !state.gl.isContextLost()) {
-          publishRenderer(state, createRenderer(canvas, state.gl, program));
-        }
-      } catch (error) {
-        warnUnavailable(error);
-      }
-    };
-    canvas.addEventListener('webglcontextlost', (event) => {
-      event.preventDefault();
-      linking?.abort();
-      publishRenderer(state, null);
-    });
-    canvas.addEventListener('webglcontextrestored', initialize);
-    void initialize();
-  } catch (error) {
-    warnUnavailable(error);
-  }
-}
-
-export function subscribeGlassReady(listener: (ready: boolean) => void): () => void {
-  startGlass();
-  readyListeners.add(listener);
-  listener(Boolean(glassState?.renderer));
-  return () => { readyListeners.delete(listener); };
-}
+export const subscribeGlassReady = context.subscribe;
+export const retryGlass = context.retry;
 
 export function renderGlass(shape: GlassShape, view: ViewBasis, look: GlassLook, scale: number): GlassImage | null {
-  startGlass();
-  return glassState?.renderer?.(shape, view, look, scale) ?? null;
+  return context.current()?.(shape, view, look, scale) ?? null;
 }

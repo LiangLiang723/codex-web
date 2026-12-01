@@ -10,8 +10,7 @@
  * small avatar draws less of each, from a mesh of fewer triangles (see fluffyDetail).
  */
 import type { EyeMark, SurfaceEye, ViewBasis } from '../../render.ts';
-import { requestFrame } from '../clock.ts';
-import { invalidateMaterialCache } from '../paint.ts';
+import { materialContext } from '../materials/context.ts';
 import { halfDepth } from '../materials/shape.ts';
 import { DYE_RAMP_SIZE, dyeRamp } from './dye.ts';
 import { ROOT_PASSES, STEP, buildMesh, rootsIn, type IndexRange, type FluffyShape } from './mesh.ts';
@@ -215,17 +214,7 @@ function colorReader(): (color: string) => Rgb {
 
 type Renderer = (shape: FluffyShape, view: ViewBasis, look: FluffyLook, scale: number) => FluffyImage | null;
 
-/** Null without WebGL2. Throws if the shaders don't compile. */
-function createRenderer(onContextRestored: () => void): Renderer | null {
-  const canvas = document.createElement('canvas');
-  // Square, and only ever grown (see below).
-  canvas.width = canvas.height = MIN_PIXELS;
-  const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, premultipliedAlpha: true, preserveDrawingBuffer: false });
-  if (!gl) return null;
-  // A lost context returns no image until the browser restores it; the avatar draws flat meanwhile.
-  canvas.addEventListener('webglcontextlost', (event) => event.preventDefault());
-  canvas.addEventListener('webglcontextrestored', onContextRestored);
-
+function createRenderer(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext, signal: AbortSignal): Renderer {
   // Texture units: 0 fibers, 1 eye distance tiles, 2 root density, 3 dye ramp.
   const samplers = ['pile', 'eyeField', 'brushedPile', 'dyeRamp'];
   /** One program per brush (see fragmentShader), linked when an avatar of such a size is first drawn. */
@@ -349,7 +338,7 @@ function createRenderer(onContextRestored: () => void): Renderer | null {
       sweepPending = true;
       setTimeout(() => {
         sweepPending = false;
-        sweep();
+        if (!signal.aborted) sweep();
       }, IDLE_MS);
     }
   };
@@ -503,25 +492,11 @@ function createRenderer(onContextRestored: () => void): Renderer | null {
   };
 }
 
-let renderer: Renderer | null | undefined;
+const context = materialContext<Renderer>(MIN_PIXELS, true, createRenderer,
+  (error) => console.warn('open-bot-avatar: fluffy is unavailable, drawing flat', error));
+export const subscribeFluffyReady = context.subscribe;
+export const retryFluffy = context.retry;
 
-/**
- * Render `shape` under `view` at `scale` pixels per viewBox unit. Null where fluffy can't be
- * drawn (no WebGL2, or its context is lost): the caller paints flat instead.
- */
 export function renderFluffy(shape: FluffyShape, view: ViewBasis, look: FluffyLook, scale: number): FluffyImage | null {
-  if (renderer === undefined) {
-    renderer = null;
-    try {
-      // After a restore everything on the GPU is gone: invalidate cached fallbacks and redraw.
-      renderer = createRenderer(() => {
-        renderer = undefined;
-        invalidateMaterialCache();
-        requestFrame();
-      });
-    } catch (error) {
-      console.warn('open-bot-avatar: fluffy is unavailable, drawing flat', error);
-    }
-  }
-  return renderer?.(shape, view, look, scale) ?? null;
+  return context.current()?.(shape, view, look, scale) ?? null;
 }

@@ -18,7 +18,8 @@ export async function prepareBotMaterials(output) {
           import { ${kind} } from "./dom/materials/${kind}.ts";
           import { createMaterialTextures } from ${JSON.stringify(texture)};
           export const { getTextures, renderFrame } = createMaterialTextures(${kind}.render);
-          ${kind === "glass" ? 'export { subscribeReady } from "./dom/materials/glass.ts";' : ""}
+          export { ${kind === "glass" ? "subscribeGlassReady" : "subscribeFluffyReady"} as subscribeReady,
+            ${kind === "glass" ? "retryGlass" : "retryFluffy"} as retry } from "./dom/${kind}/renderer.ts";
         `,
       },
       banner: { js: `/*\n${license.trim()}\n*/` },

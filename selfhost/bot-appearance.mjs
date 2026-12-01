@@ -4,7 +4,7 @@ export function installBotAppearance(document, materials, favicon, bakedAssets) 
   const root = document.documentElement;
   const icon = document.querySelector("link[data-codex-bot-favicon]");
   const win = document.defaultView;
-  const subscribers = new Set(), imports = new Map();
+  const subscribers = new Set(), imports = new Map(), importFailures = new Map();
   const patterns = document.createElementNS(ns, "svg");
   patterns.setAttribute("width", "0");
   patterns.setAttribute("height", "0");
@@ -13,7 +13,7 @@ export function installBotAppearance(document, materials, favicon, bakedAssets) 
   const defs = patterns.appendChild(document.createElementNS(ns, "defs"));
   const originalPaints = new Map(), bakedPaints = new Map();
   let byTexture = new WeakMap(), byUrl = new Map(), patternCount = 0;
-  let preference, native, unsubscribeReady, assetRevision = 0, materialRevision = 0, resolution, loadingResolution;
+  let preference, selectedApi, native, unsubscribeReady, assetRevision = 0, materialRevision = 0, resolution, loadingResolution;
 
   function pattern(texture) {
     const cache = typeof texture === "string" ? byUrl : byTexture;
@@ -78,18 +78,19 @@ export function installBotAppearance(document, materials, favicon, bakedAssets) 
     return bakedPaints.get(key);
   }
   function paintFor(shape, outline, useSurface) {
-    const { renderer, color, material } = preference;
+    const { renderer, material } = preference;
     if (material === "flat") return null;
     const source = native && originalSource(shape, outline, useSurface);
-    const saved = renderer === "live" && source ? undefined : bakedPaint(shape, useSurface);
-    let paint;
-    if (saved && (!source || saved.matches(source.textures, useSurface))) paint = saved.paint;
-    else if (source) paint = originalPaint(source, useSurface);
-    if (!paint) return saved === undefined && bakedAssets && !native ? { pending: true } : null;
-    const api = source && native;
-    // 静态纹理只负责装饰。三个选项均把当前视线、形变、眼窝和密度交给原版体积着色器。
-    return { ...paint, renderFrame: api && ((area, eyes, view, morphing, density) =>
-      api.renderFrame(outline, color, area, eyes, view, useSurface || morphing, density)) };
+    let saved = renderer === "live" && source ? undefined : bakedPaint(shape, useSurface);
+    if (source) {
+      try {
+        if (!saved || !saved.matches(source.textures, useSurface)) return originalPaint(source, useSurface);
+      } catch {
+        // 纹理校验或像素读回可能暂时失败。只影响 SVG 装饰，当前体积着色器仍由订阅单独交给播放器。
+        saved ??= bakedPaint(shape, useSurface);
+      }
+    }
+    return saved?.paint ?? (saved === undefined && bakedAssets && !native ? { pending: true } : null);
   }
   function updateFavicon() {
     if (!icon) return;
@@ -107,7 +108,7 @@ export function installBotAppearance(document, materials, favicon, bakedAssets) 
   function startMaterial(material) {
     const revision = ++materialRevision;
     unsubscribeReady?.();
-    unsubscribeReady = native = undefined;
+    unsubscribeReady = selectedApi = native = undefined;
     if (material === "flat") return;
     if (bakedAssets && !loadingResolution) loadingResolution = bakedAssets.info().then((info) => {
       resolution = info.resolution;
@@ -115,18 +116,44 @@ export function installBotAppearance(document, materials, favicon, bakedAssets) 
       notify();
     }).catch(() => { loadingResolution = undefined; });
     const path = materials[material];
-    if (!imports.has(path)) imports.set(path, import(new URL(path, win.location.origin + "/").href).catch(() => null));
+    const known = imports.has(path);
+    if (!known) {
+      const url = new URL(path, win.location.origin + "/");
+      const failures = importFailures.get(path) ?? 0;
+      // 浏览器的模块表会记住失败的 URL。仅重试真实下载失败的同版本模块。
+      if (failures) url.searchParams.set("retry", String(failures));
+      imports.set(path, import(url.href).catch(() => {
+        imports.delete(path);
+        importFailures.set(path, failures + 1);
+        return null;
+      }));
+    }
     void imports.get(path).then((api) => {
       if (revision !== materialRevision || !api) return;
+      selectedApi = api;
+      if (known) api.retry();
       const setReady = (ready) => {
         if (revision !== materialRevision || native === (ready ? api : undefined)) return;
         native = ready ? api : undefined;
         originalPaints.clear();
         notify();
       };
-      if (api.subscribeReady) unsubscribeReady = api.subscribeReady(setReady);
-      else setReady(true);
+      unsubscribeReady = api.subscribeReady(setReady);
     });
+  }
+  function retryUnavailable() {
+    if (document.hidden || preference.material === "flat" || native) return;
+    if (selectedApi) selectedApi.retry();
+    else if (!imports.has(materials[preference.material])) startMaterial(preference.material);
+  }
+  function resume() {
+    if (document.hidden || preference.material === "flat") return;
+    const wasReady = native;
+    retryUnavailable();
+    if (native && native === wasReady) {
+      for (const [key, entry] of originalPaints) if (!entry) originalPaints.delete(key);
+      notify();
+    }
   }
   function refresh() {
     const custom = root.style.getPropertyValue("--codex-bot-color");
@@ -149,6 +176,7 @@ export function installBotAppearance(document, materials, favicon, bakedAssets) 
       byUrl = new Map();
     }
     if (previous?.material !== material) startMaterial(material);
+    else if (previous.renderer !== renderer || previous.color !== color) retryUnavailable();
     notify();
   }
   new win.MutationObserver(refresh).observe(root, {
@@ -156,12 +184,19 @@ export function installBotAppearance(document, materials, favicon, bakedAssets) 
     attributeFilter: ["class", "style", "data-codex-bot-material", "data-codex-bot-renderer", "data-zcode-browser-theme-surface"],
   });
   refresh();
+  document.addEventListener("visibilitychange", resume);
+  win.addEventListener("pageshow", resume);
+  win.addEventListener("online", resume);
+  win.addEventListener("focus", retryUnavailable);
   return {
     subscribe(shape, outline, useSurface, size, receive) {
       let active = true, requested = false, frames;
       function update() {
-        const { renderer } = preference;
-        receive(paintFor(shape, outline, useSurface), renderer, frames);
+        const { renderer, material, color } = preference;
+        const api = native;
+        const volume = api && { mode: material, color, renderFrame: (area, eyes, view, morphing, density) =>
+          api.renderFrame(outline, color, area, eyes, view, useSurface || morphing, density) };
+        receive(paintFor(shape, outline, useSurface), renderer, frames, volume);
         if (renderer !== "baked-animation" || requested) return;
         requested = true;
         void bakedAssets.frames(shape, size).then((lookup) => {

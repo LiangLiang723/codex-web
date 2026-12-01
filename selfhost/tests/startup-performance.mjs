@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { chromium } from "playwright-core";
 import { build, preview } from "vite";
+import { verifyMaterialRecovery, verifyWorkTrack } from "./fixtures/brand-material-recovery.mjs";
 import { verifyRendererParity } from "./fixtures/brand-renderer-parity.mjs";
 import { browserStateFixture } from "./fixtures/browser-state.mjs";
 
@@ -380,6 +381,8 @@ try {
     const comparison = await chromium.launch({ channel: "chrome", args: ["--proxy-server=direct://", "--disable-gpu-rasterization"] });
     try {
       await verifyRendererParity(comparison, base, html);
+      await verifyMaterialRecovery(comparison, base, html);
+      await verifyWorkTrack(comparison, base, html);
     } finally {
       await comparison.close();
     }

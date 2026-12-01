@@ -9,6 +9,9 @@ const manifestPath = /^assets\/codex-bot-baked-[a-f0-9]{16}\/manifest\.json$/u;
 export async function botSourceFingerprint() {
   const names = (await readdir(dir)).filter((name) => /^(?:bot-|prepare-bot-).+\.mjs$/u.test(name));
   names.push("install-bot-assets.mjs", "package-bot-assets.mjs", "upstreams.lock.json", "../packages/ui/src/brand/contract.ts");
+  for (const name of ["materials/context.ts", "glass/renderer.ts", "glass/shaders.ts", "fluffy/renderer.ts", "fluffy/shaders.ts"]) {
+    names.push("../upstream/open-bot-avatar/src/dom/" + name);
+  }
   const hash = createHash("sha256");
   for (const name of names.sort()) {
     hash.update(name).update("\0").update(await readFile(new URL(name, dir))).update("\0");

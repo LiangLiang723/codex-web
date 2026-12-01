@@ -123,6 +123,12 @@ function adapt(from, to) {
   assert.equal(player.split(from).length, 2, "Anatomy renderer integration point changed");
   player = player.replace(from, to);
 }
+// 普通工作与多种工具活动共用一套原版轨道。换活动名时重新抽轨会不断触发 0.35 秒的桥接动作。
+adapt("setState(v) { v !== u && G.states[v] && b(v); },", `setState(v) {
+      if (v === u || !G.states[v]) return;
+      if (l === G.states.working && G.states[v] === l) u = v;
+      else b(v);
+    },`);
 adapt("function bT(e, t, G)", "function bT(e, t, G, outline)");
 adapt(
   "body: [yM(s, [Math.abs(r) * i, Math.abs(o) * i], yT)]",
@@ -213,21 +219,22 @@ adapt(
       lastModel.materialView = [xx, -yx, zx, -xy, yy, -zy, xz, -yz, zz];
       lastModel.materialMorph = frame.morph != null;
     }
-    renderer.render(lastModel, skin, rendererMode);`,
+    renderer.render(lastModel, skin, rendererMode, volume);`,
 );
 adapt(
   "  const renderFrame = () => {",
-  "  let lastModel, skin, rendererMode, bakedFrame;\n  const renderFrame = () => {",
+  "  let lastModel, skin, rendererMode, bakedFrame, volume;\n  const renderFrame = () => {",
 );
 adapt(
   "  const warnedBodies = new Set;",
   `  const redraw = () => {
     if (lastModel) renderFrame();
   };
-  const unbindAppearance = opts.bindAppearance?.((next, mode, frames) => {
+  const unbindAppearance = opts.bindAppearance?.((next, mode, frames, nextVolume) => {
     skin = next;
     rendererMode = mode;
     bakedFrame = frames;
+    volume = nextVolume;
     redraw();
   });
   const warnedBodies = new Set;`,
@@ -258,16 +265,17 @@ adapt(
       setA(eye, "visibility", painted ? "hidden" : null);
     }
   };
-  const render = (model, skin, rendererMode) => {
-    setA(svg, "data-bot-material", skin?.mode ?? null);
-    setA(svg, "data-bot-color", skin?.color ?? null);
+  const render = (model, skin, rendererMode, volume) => {
     setA(svg, "data-bot-renderer", rendererMode ?? null);
     setA(svg, "opacity", skin?.pending ? 0 : null);
     const compositeMaterial = (eyePaths, clipId) => {
-      const painted = live?.draw(model, skin, eyePaths);
+      const painted = live?.draw(model, volume, eyePaths);
+      const visibleMaterial = painted ? volume : skin;
+      setA(svg, "data-bot-material", visibleMaterial?.mode ?? null);
+      setA(svg, "data-bot-color", visibleMaterial?.color ?? null);
       setA(bodyP, "visibility", painted ? "hidden" : null);
       setA(eyesP, "visibility", painted ? "hidden" : null);
-      drawMaterialEyes(eyePaths, skin?.eye, clipId, painted);
+      drawMaterialEyes(skin?.eye ? eyePaths : [], skin?.eye, clipId, painted);
     };`,
 );
 adapt('setA(haloP, "fill", `url(#${uid}-ghalo)`)', 'setA(haloP, "fill", skin?.surface ?? `url(#${uid}-ghalo)`)');
@@ -275,14 +283,14 @@ adapt('setA(bodyP, "fill", `url(#${uid}-gbody)`)', 'setA(bodyP, "fill", skin?.bo
 adapt('} else setA(bodyP, "fill", model.inkPaint);', '} else setA(bodyP, "fill", skin?.body ?? model.inkPaint);');
 adapt(
   '      setA(eyesP, "clip-path", null);\n      return;',
-  '      setA(eyesP, "clip-path", null);\n      compositeMaterial(skin ? model.surfaceEyes?.() ?? [] : []);\n      return;',
+  '      setA(eyesP, "clip-path", null);\n      compositeMaterial(skin || volume ? model.surfaceEyes?.() ?? [] : []);\n      return;',
 );
 adapt(
   'const bodyD = da(model.bodyPts), eyesD = model.eyesPts.map(da).join("");\n    setA(bodyP, "d", bodyD); setA(bodyP, "fill", model.inkPaint);',
   `const bodyD = da(model.bodyPts), eyePaths = model.eyesPts.map(da), eyesD = eyePaths.join("");
     setA(bodyP, "d", bodyD); setA(bodyP, "fill", (model.materialMorph ? skin?.surface : skin?.body) ?? model.inkPaint);
     if (skin) setA(clipBody, "d", bodyD);
-    compositeMaterial(skin ? eyePaths : [], \`url(#\${uid}-body)\`);`,
+    compositeMaterial(skin || volume ? eyePaths : [], \`url(#\${uid}-body)\`);`,
 );
 adapt("const renderParts = (parts, inkPaint) => {", "const renderParts = (parts, inkPaint, strokePaint = inkPaint) => {");
 adapt(
@@ -309,6 +317,9 @@ const previewStates = {
   all: { clips, next: "idle" },
   ...Object.fromEntries(clips.map((name) => [`clip:${name}`, { clips: [name] }])),
 };
+// 只有完整配方相同的工作状态共用身份，带有不同表情、形变或后继的状态仍按原版过渡。
+const workRecipe = JSON.stringify(recipes.states.working);
+const workAliases = Object.keys(recipes.states).filter((state) => JSON.stringify(recipes.states[state]) === workRecipe);
 const config = makeConfig(recipes);
 const runtime = createRuntime(config);
 createStateMachine(config, runtime, "idle", { isResting: true });
@@ -344,6 +355,7 @@ const bundle = await build({
         const points = outlines[shape]?.points;
         return points ? "M" + points.map(([x, y]) => [50 + x * 32, 50 + y * 32].join(" ")).join("L") + "Z" : null;
       };
+      for (const state of ${JSON.stringify(workAliases)}) data.states[state] = data.states.working;
       Object.assign(data.states, ${JSON.stringify(previewStates)});
       export const favicon = {
         body: ${JSON.stringify(model.bodyD)}, eyes: ${JSON.stringify(faviconEyes)},
