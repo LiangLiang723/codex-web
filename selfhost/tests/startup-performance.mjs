@@ -373,11 +373,19 @@ try {
     html,
     /\/assets\/(Workbench|PrivateShare|SettingsPage|PreviewPane|IntlProvider|katex|mermaid|zh-CN|en-US|ja-JP|ru-RU|ko-KR)-/,
   );
-  browser = await chromium.launch({ channel: "chrome", args: ["--proxy-server=direct://"] });
-  if (html.includes('name="codex-bot-baked"')) {
-    await verifyRendererParity(browser, base, html);
-    await verifyBakedStartup(browser, base);
+  const bakedBuild = html.includes('name="codex-bot-baked"');
+  if (bakedBuild) {
+    // Chrome 的 GPU 栅格化会让同一静止 SVG 的抗锯齿边缘在连续截图间抖动。
+    // 仅锁定像素对照用的 2D 栅格化，材质仍用真实 WebGL2，启动与交互验收沿用常规浏览器。
+    const comparison = await chromium.launch({ channel: "chrome", args: ["--proxy-server=direct://", "--disable-gpu-rasterization"] });
+    try {
+      await verifyRendererParity(comparison, base, html);
+    } finally {
+      await comparison.close();
+    }
   }
+  browser = await chromium.launch({ channel: "chrome", args: ["--proxy-server=direct://"] });
+  if (bakedBuild) await verifyBakedStartup(browser, base);
   if (html.includes('name="codex-bot-anatomy"')) {
     await verifyGlassStartup(browser, base);
     await verifyGlassStartup(browser, base, { direct: true, hidden: true });
