@@ -18,10 +18,16 @@ try {
   await access(join(stage, entry.anatomy));
   const base = join(stage, dirname(entry.manifest));
   assert.equal(manifest.shapes.length, 25);
-  const motions = Object.values(manifest.animations.motions);
-  assert.equal(motions.length, 81);
+  assert(manifest.frameSizes.length > 0 && manifest.materials.length > 0 && manifest.colors.length > 0);
+  await access(join(base, "frames", "poses.json"));
   for (const shape of manifest.shapes) {
-    await Promise.all(motions.map(({ file }) => access(join(base, "animations", shape, `${file}.webp`))));
+    await Promise.all(manifest.frameSizes.map((size) => access(join(base, "frames", shape, `${size}.frames`))));
+  }
+  for (const material of manifest.materials) {
+    for (const color of manifest.colors) {
+      const names = [...manifest.shapes.map((shape) => shape + ".png"), "eye.png", "surface.png", "palette.json", "icon.svg"];
+      await Promise.all(names.map((name) => access(join(base, material, color, name))));
+    }
   }
   const indexPath = join(web, "index.html");
   const index = installBotEntry(await readFile(indexPath, "utf8"), entry);

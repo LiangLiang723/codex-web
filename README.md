@@ -48,14 +48,14 @@ sh selfhost/update.sh --no-build
 
 用 `CODEX_WEB_BOT_ANATOMY=1 docker compose build` 构建带参考动画的桌宠镜像。离线构建可将固定版参考仓库检出内容打包为 `selfhost/.anatomy-reference.tgz`。详情见 [桌宠构建规格](specs/selfhost-codex/brand-and-conversation-pet.md)。
 
-预烘焙资源在 Mac 上打包。安装工作区依赖和 Chrome 后，使用固定版本的 Anatomy 检出目录生成资源包，再构建镜像。发布源码归档时，可将命令生成的 `selfhost/.bot-assets.tgz` 通过 `selfhost/export.py --bot-assets` 一起携带。
+预烘焙资源在 Mac 上打包。安装工作区依赖并在 Mac 上启用 Chrome 的 WebGL2 硬件加速后，使用固定版本的 Anatomy 检出目录生成资源包，再构建镜像。发布源码归档时，可将命令生成的 `selfhost/.bot-assets.tgz` 通过 `selfhost/export.py --bot-assets` 一起携带。
 
 ```sh
 node selfhost/package-bot-assets.mjs /path/to/pinned/anatomy-checkout
 CODEX_WEB_BOT_PREBAKE=1 docker compose build
 ```
 
-Mac 打包参数 `CODEX_WEB_BOT_PREBAKE_MATERIALS` 默认为 `glass,fluffy`，`CODEX_WEB_BOT_PREBAKE_RESOLUTION` 默认为 `256`。镜像构建校验并装入纹理和精灵图，启动后直接提供这些静态文件。启用后可在桌宠外观中选择渲染方式，默认使用预渲染材质。详见 [桌宠构建规格](specs/selfhost-codex/brand-and-conversation-pet.md#渲染方式与预烘焙资源)。
+Mac 打包参数 `CODEX_WEB_BOT_PREBAKE_MATERIALS` 默认为 `glass,fluffy`，`CODEX_WEB_BOT_PREBAKE_RESOLUTION` 默认为原版的 `160` 像素。镜像构建校验并装入无损纹理和矢量帧，启动后直接提供这些静态文件。启用后可在桌宠外观中选择渲染方式，默认使用预渲染材质。三种方式共用原版动画时钟和 WebGL2 动态着色，预渲染动画只在姿态和尺寸匹配时复用帧。详见 [桌宠构建规格](specs/selfhost-codex/brand-and-conversation-pet.md#渲染方式与预烘焙资源)。
 
 ## 连接和切换主机
 

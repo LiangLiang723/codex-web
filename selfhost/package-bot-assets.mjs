@@ -17,7 +17,7 @@ try {
   const source = await botSourceFingerprint();
   await mkdir(join(stage, "assets"));
   await writeFile(join(stage, "index.html"), "<!doctype html><html><head></head><body></body></html>\n");
-  for (const [script, ...args] of [["prepare-bot-anatomy.mjs", resolve(reference), stage], ["prepare-bot-baked.mjs", stage]]) {
+  for (const [script, ...args] of [["prepare-bot-anatomy.mjs", resolve(reference), stage, join(stage, "frames")], ["prepare-bot-baked.mjs", stage]]) {
     const child = run(process.execPath, [fileURLToPath(new URL(script, import.meta.url)), ...args]);
     child.child.stdout.pipe(process.stdout, { end: false });
     child.child.stderr.pipe(process.stderr, { end: false });

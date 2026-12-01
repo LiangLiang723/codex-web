@@ -9,7 +9,7 @@ import { build } from "esbuild";
 import { prepareBotMaterials } from "./prepare-bot-materials.mjs";
 
 const revision = "debd41625da89b4c4fde43b3b1f0add6dc113c02";
-const [referenceArg, outputArg] = process.argv.slice(2);
+const [referenceArg, outputArg, frameDirectory] = process.argv.slice(2);
 if (referenceArg === "--print-revision" && !outputArg) {
   console.log(revision);
   process.exit(0);
@@ -47,8 +47,6 @@ const stateDurations = Object.fromEntries(
     return [name, Math.round(duration * 1_000)];
   }),
 );
-const bakedDurations = { ...stateDurations,
-  ...Object.fromEntries(clips.map((name) => [`clip:${name}`, Math.round(clipDurations.get(name) * 1000)])) };
 assert.equal(new Set(clips).size, 28);
 assert.equal(Object.keys(recipes.states).length, 53);
 assert(index.includes("<head>") && !index.includes('name="codex-bot-anatomy"'));
@@ -204,26 +202,32 @@ adapt(
   `const frame = rt.frame();
     // 造型选择用正脸缩略图，播放器的会话帧仍使用原始朝向。
     if (opts.frontFacing) frame.quat = [1, 0, 0, 0];
-    lastModel = buildModel(frame, theme, size, G, gE, trail, warnBody, opts.outline);
+    const saved = theme.cutout && rendererMode === "baked-animation" && bakedFrame?.(frame);
+    lastModel = saved ? { ...saved, inkPaint: theme.inkPaint ?? Nr(theme.ink), spotPaint: theme.spotPaint ?? Nr(theme.spot) }
+      : buildModel(frame, theme, size, G, gE, trail, warnBody, opts.outline);
+    const source = saved ? "baked" : "native";
+    if (renderer.svg.dataset.botFrameSource !== source) renderer.svg.dataset.botFrameSource = source;
     if (lastModel) {
       // Anatomy 使用 Y 向上和行主序，材质使用 Y 向下和 WebGL 的列主序。
       const [xx, xy, xz, yx, yy, yz, zx, zy, zz] = ir(frame.quat);
       lastModel.materialView = [xx, -yx, zx, -xy, yy, -zy, xz, -yz, zz];
       lastModel.materialMorph = frame.morph != null;
     }
-    renderer.render(lastModel, skin);`,
+    renderer.render(lastModel, skin, rendererMode);`,
 );
 adapt(
   "  const renderFrame = () => {",
-  "  let lastModel, skin;\n  const renderFrame = () => {",
+  "  let lastModel, skin, rendererMode, bakedFrame;\n  const renderFrame = () => {",
 );
 adapt(
   "  const warnedBodies = new Set;",
   `  const redraw = () => {
-    if (lastModel) renderer.render(lastModel, skin);
+    if (lastModel) renderFrame();
   };
-  const unbindAppearance = opts.bindAppearance?.(next => {
+  const unbindAppearance = opts.bindAppearance?.((next, mode, frames) => {
     skin = next;
+    rendererMode = mode;
+    bakedFrame = frames;
     redraw();
   });
   const warnedBodies = new Set;`,
@@ -232,17 +236,6 @@ adapt("function createRenderer(doc, uid, S, G)", "function createRenderer(doc, u
 adapt('const eyesP = mk("path", {}, headG);', 'const eyesP = mk("path", {}, headG);\n  const live = createMaterialLayer?.(svg, headG, redraw);');
 adapt("renderer = createRenderer(doc, uid, size, G);", "renderer = createRenderer(doc, uid, size, G, opts.createMaterialLayer, redraw);");
 adapt("return { svg, render };", "return { svg, render, materialFps: () => live?.fps(), dispose: () => live?.dispose() };");
-adapt("let rafId = 0, lastT = 0, running = !1, inView = !0, io = null;",
-  "let rafId = 0, lastT = 0, running = !1, inView = !0, io = null, rasterPlayback = false;");
-adapt("if (running || !inView || destroyed || !ready || isStatic || frozenAt != null) return;",
-  "if (running || !inView || destroyed || !ready || isStatic || frozenAt != null || rasterPlayback) return;");
-adapt("get el() { return renderer?.svg ?? null; },", `get el() { return renderer?.svg ?? null; },
-    setRasterPlayback: whenReady(active => {
-      rasterPlayback = active;
-      renderer.svg.style.display = active ? "none" : "";
-      if (active) stopLoop();
-      else { renderFrame(); wake(); }
-    }),`);
 adapt(
   'if (now - lastT < frameDur - 1) { rafId = win.requestAnimationFrame(tick); return; }',
   `// 体积着色随 Anatomy 的时钟绘制，给玻璃光线步进留出每帧预算。
@@ -265,10 +258,10 @@ adapt(
       setA(eye, "visibility", painted ? "hidden" : null);
     }
   };
-  const render = (model, skin) => {
+  const render = (model, skin, rendererMode) => {
     setA(svg, "data-bot-material", skin?.mode ?? null);
     setA(svg, "data-bot-color", skin?.color ?? null);
-    setA(svg, "data-bot-renderer", skin?.renderer ?? null);
+    setA(svg, "data-bot-renderer", rendererMode ?? null);
     setA(svg, "opacity", skin?.pending ? 0 : null);
     const compositeMaterial = (eyePaths, clipId) => {
       const painted = live?.draw(model, skin, eyePaths);
@@ -339,7 +332,6 @@ const bundle = await build({
       import { installBotAppearance } from ${JSON.stringify(fileURLToPath(new URL("bot-appearance.mjs", import.meta.url)))};
       import { createBotMaterialLayer } from ${JSON.stringify(fileURLToPath(new URL("bot-live-material.mjs", import.meta.url)))};
       import { createBakedAssets } from ${JSON.stringify(fileURLToPath(new URL("bot-baked-assets.mjs", import.meta.url)))};
-      import { withBakedAnimation } from ${JSON.stringify(fileURLToPath(new URL("bot-baked-animation.mjs", import.meta.url)))};
       const data = ${JSON.stringify(recipes)};
       const outlines = ${JSON.stringify(outlines)};
       export const clips = ${JSON.stringify(clips)};
@@ -347,7 +339,6 @@ const bundle = await build({
       export const shapes = data.shapes.names;
       export const states = { ...data.states };
       export const stateDurations = ${JSON.stringify(stateDurations)};
-      export const bakedDurations = ${JSON.stringify(bakedDurations)};
       export const materials = ${JSON.stringify(materials)};
       export const materialOutline = (shape) => {
         const points = outlines[shape]?.points;
@@ -360,22 +351,16 @@ const bundle = await build({
       const bakedAssets = globalThis.document && createBakedAssets(document);
       export const hasBakedAssets = !!bakedAssets;
       const appearance = globalThis.document && installBotAppearance(document, materials, favicon, bakedAssets);
-      export const createBakeBot = (host, options, skin) => createGrokBot(host, {
-        ...options, data, outline: outlines[options.shape], bindAppearance: receive => receive(skin),
-      });
       export const createBot = (host, options = {}) => {
         const shape = options.shape ?? "sphere";
         // 正面造型选项共用体积，以 Anatomy 的轮廓投影各自的形状。
         const useSurface = options.frontFacing && shape !== "sphere";
         const outline = useSurface ? null : materialOutline(shape);
-        const player = createGrokBot(host, {
+        return createGrokBot(host, {
           ...options, data, outline: outlines[shape],
           createMaterialLayer: createBotMaterialLayer,
-          bindAppearance: receive => appearance?.subscribe(shape, outline, useSurface, receive),
+          bindAppearance: receive => appearance?.subscribe(shape, outline, useSurface, options.size ?? 320, receive),
         });
-        return bakedAssets && !options.staticMode && !options.reducedMotion && options.frozenAt == null
-          ? withBakedAnimation(player, host, { ...options, shape }, appearance, bakedAssets, bakedDurations)
-          : player;
       };
 
       // HTML 启动壳早于 React 出现。独立加载同一模块，首帧就绪后再替换主题标志。
@@ -461,3 +446,9 @@ await writeFile(
     .replace("</body>", `  <script type="module" async src="/assets/${filename}"></script>\n  </body>`),
 );
 console.log(`Anatomy preview: ${clips.length} clips, ${Object.keys(recipes.states).length} states, ${shapes.length} shapes.`);
+
+if (frameDirectory) {
+  const { prepareBotFrames } = await import("./prepare-bot-frames.mjs");
+  const adapted = await import("data:text/javascript;base64," + Buffer.from(player).toString("base64"));
+  await prepareBotFrames(frameDirectory, adapted, { ...recipes, states: { ...recipes.states, ...previewStates } }, outlines);
+}

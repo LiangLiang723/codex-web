@@ -32,9 +32,9 @@ export function addBakedEntry(html, manifest) {
     <meta name="codex-bot-baked" content="${manifest}">
     <style>
       html:not([data-codex-bot-material]) .zcode-boot-loading__mark { opacity: 0; }
-      html[data-codex-bot-material]:not([data-codex-bot-material="flat"]):not([data-codex-bot-renderer="live"])
+      html[data-codex-bot-material]:not([data-codex-bot-material="flat"])
         #zcode-boot-screen .zcode-boot-loading__logo { visibility: hidden; }
-      html[data-codex-bot-material]:not([data-codex-bot-material="flat"]):not([data-codex-bot-renderer="live"]):not([data-codex-bot-anatomy-unavailable])
+      html[data-codex-bot-material]:not([data-codex-bot-material="flat"]):not([data-codex-bot-anatomy-unavailable])
         [data-codex-bot]:not([data-bot-engine="anatomy"]) { opacity: 0; }
     </style>`);
 }

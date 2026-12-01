@@ -1,117 +1,40 @@
-import { createBakeBot, favicon, materialOutline } from "/anatomy.mjs";
-import { getSoftwareTextures } from "/materials.mjs";
+import { favicon, materialOutline, materials } from "/anatomy.mjs";
 import { faviconSVG, texturePattern } from "/paint.mjs";
 
-function webp(canvas) {
-  if (!canvas) throw new Error("Missing baked texture");
-  const result = canvas.toDataURL("image/webp", 0.9);
-  if (!result.startsWith("data:image/webp;base64,")) throw new Error("WebP encoding failed");
-  return result;
-}
-
-function svgPaint(material, color, textures) {
-  const nodes = ["body", "eye", "surface"].map((key) => texturePattern(document, key, textures[key]));
-  return {
-    nodes,
-    paint: {
-      mode: material, color, body: "url(#body)", eye: "url(#eye)", surface: "url(#surface)",
-      stroke: textures.stroke, iconDefs: () => nodes.slice(0, 2).map((node) => node.outerHTML).join(""),
-    },
-  };
-}
-
-function textures({ material, shape, color, resolution, bodyOnly }) {
-  const pixels = getSoftwareTextures(material, materialOutline(shape), color, resolution, bodyOnly);
-  const result = { body: webp(pixels?.outline) };
-  if (bodyOnly) return result;
-  result.eye = webp(pixels.eye);
-  result.surface = webp(pixels.surface);
-  const { surface } = pixels;
-  const [red, green, blue] = surface.getContext("2d")
-    .getImageData(surface.width / 2, surface.height / 2, 1, 1).data;
-  result.stroke = `rgb(${red} ${green} ${blue})`;
-  if (shape === "sphere") result.icon = faviconSVG(favicon, svgPaint(material, color, result).paint, color);
-  return result;
-}
-
-function drawMask(context, node) {
-  if (node.localName === "defs") return;
-  context.save();
-  const transforms = node.transform?.baseVal;
-  for (let i = 0; i < (transforms?.numberOfItems ?? 0); i++) {
-    const { a, b, c, d, e, f } = transforms.getItem(i).matrix;
-    context.transform(a, b, c, d, e, f);
+const palettes = new Map();
+async function loadMaterial(kind) {
+  const api = await import("/" + materials[kind]);
+  if (api.subscribeReady) {
+    let unsubscribe;
+    await new Promise((resolve) => {
+      unsubscribe = api.subscribeReady((ready) => { if (ready) resolve(); });
+    });
+    unsubscribe();
   }
-  const opacity = node.getAttribute("opacity");
-  if (opacity !== null) context.globalAlpha *= Number(opacity);
-  const pathData = node.getAttribute("d");
-  const circle = node.localName === "circle";
-  if (pathData || circle) {
-    const path = pathData ? new Path2D(pathData) : new Path2D();
-    if (circle) path.arc(Number(node.getAttribute("cx")), Number(node.getAttribute("cy")),
-      Number(node.getAttribute("r")), 0, 2 * Math.PI);
-    const clip = node.getAttribute("clip-path");
-    if (clip) {
-      const outline = document.getElementById(clip.slice(5, -1))?.firstElementChild?.getAttribute("d");
-      if (outline) context.clip(new Path2D(outline));
-    }
-    const fill = node.getAttribute("fill");
-    if (fill && fill !== "none") {
-      // 白色记录身体和装饰，黑色记录受 Anatomy 当帧轮廓约束的眼睛。
-      context.fillStyle = fill === "#000000" ? "#000" : "#fff";
-      context.fill(path, node.getAttribute("fill-rule") === "evenodd" ? "evenodd" : "nonzero");
-    }
-    if (node.hasAttribute("stroke-width")) {
-      context.strokeStyle = "#fff";
-      context.lineWidth = Number(node.getAttribute("stroke-width"));
-      context.lineCap = node.getAttribute("stroke-linecap") ?? "butt";
-      context.lineJoin = node.getAttribute("stroke-linejoin") ?? "miter";
-      const dashes = node.getAttribute("stroke-dasharray");
-      if (dashes) context.setLineDash(dashes.split(/\s+/u).map(Number));
-      context.stroke(path);
-    }
-  } else {
-    for (const child of node.children) drawMask(context, child);
-  }
-  context.restore();
+  return api;
 }
 
-async function animation(shape, state, { size, framesPerSecond, count, columns }) {
-  const sheet = document.createElement("canvas");
-  sheet.width = size * columns;
-  sheet.height = size * Math.ceil(count / columns);
-  const context = sheet.getContext("2d");
-  const player = createBakeBot(document.body, {
-    state, shape, size, frozenAt: 0, firstPhase: 0, seed: "baked-animation",
-    theme: { inkPaint: "#ffffff", spotPaint: "#000000", cutout: false },
+async function textures({ material, shape, colors, resolution, bodyOnly }) {
+  // 打包和浏览器直接使用同一份着色器产物，保留原版反射、染色与眼珠高光。
+  if (!palettes.has(material)) palettes.set(material, loadMaterial(material));
+  const api = await palettes.get(material);
+  const path = materialOutline(shape);
+  return colors.map((value) => {
+    const color = "#" + value;
+    const pixels = api.getTextures(path, color, resolution, bodyOnly);
+    if (!pixels?.outline) throw new Error(`Original ${material} renderer did not produce ${shape} ${color}`);
+    const result = { body: pixels.outline.toDataURL("image/png") };
+    if (bodyOnly) return result;
+    result.eye = pixels.eye.toDataURL("image/png");
+    result.surface = pixels.surface.toDataURL("image/png");
+    const sample = pixels.surface.getContext("2d").getImageData(pixels.surface.width / 2, pixels.surface.height / 2, 1, 1).data;
+    result.stroke = `rgb(${sample[0]} ${sample[1]} ${sample[2]})`;
+    const body = texturePattern(document, "body", result.body);
+    const eye = texturePattern(document, "eye", result.eye);
+    result.icon = faviconSVG(favicon, {
+      body: "url(#body)", eye: "url(#eye)", iconDefs: () => body.outerHTML + eye.outerHTML,
+    }, color);
+    return result;
   });
-  try {
-    await player.ready;
-    const svg = player.el;
-    if (!svg) throw new Error("Anatomy did not create the animation player");
-    for (let index = 0; index < count; index++) {
-      if (index) player.step(60 / framesPerSecond);
-      context.save();
-      context.translate((index % columns) * size, Math.floor(index / columns) * size);
-      context.beginPath();
-      context.rect(0, 0, size, size);
-      context.clip();
-      drawMask(context, svg);
-      context.restore();
-    }
-    return webp(sheet);
-  } finally {
-    player.destroy();
-  }
 }
-
-globalThis.botBaker = {
-  textures: ({ colors, ...options }) => colors.map((color) => textures({ color: `#${color}`, ...options })),
-  async animations({ shape, size, framesPerSecond, motions }) {
-    const sheets = [];
-    for (const [state, layout] of Object.entries(motions)) {
-      sheets.push(await animation(shape, state, { size, framesPerSecond, ...layout }));
-    }
-    return sheets;
-  },
-};
+globalThis.botBaker = { textures };

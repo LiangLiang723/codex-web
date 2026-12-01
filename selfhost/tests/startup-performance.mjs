@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { chromium } from "playwright-core";
 import { build, preview } from "vite";
+import { verifyRendererParity } from "./fixtures/brand-renderer-parity.mjs";
 import { browserStateFixture } from "./fixtures/browser-state.mjs";
 
 const web = resolve(import.meta.dirname, "../../packages/web");
@@ -221,8 +222,11 @@ async function verifyGlassStartup(browser, base, { direct = false, hidden = fals
     assert.equal(probe.links, noExtension ? 0 : 1);
 
     const icon = page.locator("link[data-codex-bot-favicon]");
-    assert.match(await icon.getAttribute("href"), /^\/codex-bot-(light|dark)\.svg\?v=4$/);
-    assert.equal(await page.locator('[data-bot-material="glass"], [data-bot-live-material="glass"]').count(), 0);
+    const hasBaked = await page.locator('meta[name="codex-bot-baked"]').count();
+    const fallbackIcon = hasBaked ? /(?:codex-bot-(?:light|dark)\.svg\?v=4|\/glass\/[a-f0-9]{6}\/icon\.svg)$/u
+      : /^\/codex-bot-(light|dark)\.svg\?v=4$/u;
+    assert.match(await icon.getAttribute("href"), fallbackIcon);
+    assert.equal(await page.locator('[data-bot-live-material="glass"]').count(), 0);
     const pet = page.locator("[data-codex-pet]");
     if (direct) await page.getByText(historyText, { exact: true }).waitFor({ timeout: 15000 });
     const editor = page.getByTestId("v4-composer-input");
@@ -243,7 +247,7 @@ async function verifyGlassStartup(browser, base, { direct = false, hidden = fals
       if (!hidden) await pet.locator('[data-bot-live-material="glass"]').waitFor({ timeout: 20000 });
     } else {
       assert.equal(await page.evaluate(() => window.glassStartupProbe.links), 0);
-      assert.match(await icon.getAttribute("href"), /^\/codex-bot-(light|dark)\.svg\?v=4$/);
+      assert.match(await icon.getAttribute("href"), fallbackIcon);
     }
     const saved = await page.evaluate(async (key) => {
       const response = await fetch("/api/selfhost/browser-state");
@@ -320,35 +324,29 @@ async function verifyBakedStartup(browser, base) {
     await studio.locator('[data-pet-shape-option="cloud"]').click();
     const preview = studio.getByTestId("bot-studio-avatar");
     await preview.locator(baked("fluffy")).waitFor();
+    await studio.getByTestId("bot-studio-custom-color").fill("#9559ee");
+    const frozen = preview.locator('svg[data-bot-material="fluffy"][data-bot-color="#9559ee"]');
+    await frozen.waitFor();
+    const reference = await frozen.innerHTML();
+    for (const mode of ["live", "baked-animation", "baked-material"]) {
+      await studio.locator(`[data-pet-renderer-option="${mode}"]`).click();
+      await preview.locator(`svg[data-bot-renderer="${mode}"][data-bot-material="fluffy"]`).waitFor();
+      assert.equal(await frozen.innerHTML(), reference, `Preset fallback drawing for ${mode}`);
+    }
     await studio.getByTestId("bot-studio-custom-color").fill("#c74ef3");
-    await preview.locator(`${baked("fluffy")}[data-bot-color="#c74ef3"]`).waitFor();
-    const tintedIcon = page.locator('link[data-codex-bot-favicon][href^="data:image/svg+xml"]');
-    await tintedIcon.waitFor({ state: "attached" });
-    const iconMarkup = decodeURIComponent(await tintedIcon.getAttribute("href"));
-    assert.match(iconMarkup, /id="bot-tint"/u);
-    assert.match(iconMarkup, /data:image\/webp/u);
-    assert.equal(await page.evaluate(() => window.botWebGLCalls), 0);
-    assert.deepEqual(shaders, []);
-    await page.emulateMedia({ reducedMotion: "no-preference" });
     await studio.locator('[data-pet-renderer-option="baked-animation"]').click();
-    const spriteSelector = 'svg[data-bot-renderer="baked-animation"][data-bot-color="#c74ef3"]';
-    const sprite = preview.locator(spriteSelector);
-    await sprite.scrollIntoViewIfNeeded();
-    assert.match(await sprite.locator("mask image").first().getAttribute("href"), /\/animations\/cloud\/\d+\.webp$/u);
-    const frame = await sprite.getAttribute("data-bot-frame");
-    await page.waitForFunction(({ selector, first }) => {
-      const next = document.querySelector(`[data-testid="bot-studio-avatar"] ${selector}`)?.dataset.botFrame;
-      return next != null && next !== first;
-    }, { selector: spriteSelector, first: frame }, { timeout: 15000 });
+    await preview.locator('svg[data-bot-renderer="baked-animation"]:not([data-bot-material])').waitFor();
+    assert.equal(await page.locator("canvas[data-bot-live-material]").count(), 0);
+    assert(await page.evaluate(() => window.botWebGLCalls > 0));
+    assert(shaders.some((path) => path.includes("-glass-")) && shaders.some((path) => path.includes("-fluffy-")));
     await page.waitForFunction(async (key) => {
       const state = await (await fetch("/api/selfhost/browser-state")).json();
       return JSON.parse(state[key]).renderer === "baked-animation";
     }, petPreference);
     await page.reload();
     await page.locator('html[data-codex-bot-renderer="baked-animation"]').waitFor({ state: "attached" });
-    assert.equal(await page.evaluate(() => window.botWebGLCalls), 0);
     assert.deepEqual(generatedRequests, []);
-    console.log("PASS static baked textures, custom color, sprite playback and saved preference");
+    console.log("PASS shared offline preset fallback, custom color fallback and saved renderer preference");
   } finally {
     await page.close();
   }
@@ -376,7 +374,10 @@ try {
     /\/assets\/(Workbench|PrivateShare|SettingsPage|PreviewPane|IntlProvider|katex|mermaid|zh-CN|en-US|ja-JP|ru-RU|ko-KR)-/,
   );
   browser = await chromium.launch({ channel: "chrome", args: ["--proxy-server=direct://"] });
-  if (html.includes('name="codex-bot-baked"')) await verifyBakedStartup(browser, base);
+  if (html.includes('name="codex-bot-baked"')) {
+    await verifyRendererParity(browser, base, html);
+    await verifyBakedStartup(browser, base);
+  }
   if (html.includes('name="codex-bot-anatomy"')) {
     await verifyGlassStartup(browser, base);
     await verifyGlassStartup(browser, base, { direct: true, hidden: true });

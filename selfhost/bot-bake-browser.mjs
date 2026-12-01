@@ -5,19 +5,19 @@ import { chromium } from "playwright-core";
 const origin = "http://bot-bake.invalid";
 const html = '<!doctype html><meta charset="utf-8"><script type="module" src="/baker.mjs"></script>';
 
-export async function openBotBaker(publicDir, anatomy, materialFile) {
+export async function openBotBaker(publicDir, anatomy, materials) {
   const sources = new Map([
     ["/anatomy.mjs", join(publicDir, anatomy)],
     ["/baker.mjs", new URL("bot-bake-page.mjs", import.meta.url)],
     ["/paint.mjs", new URL("bot-svg-paint.mjs", import.meta.url)],
-    ["/materials.mjs", materialFile],
+    ...Object.values(materials).map((path) => ["/" + path, join(publicDir, path)]),
   ]);
   const files = new Map(await Promise.all([...sources].map(async ([path, file]) => [path, await readFile(file)])));
   const executablePath = process.env.CODEX_WEB_BOT_CHROMIUM_PATH;
   const browser = await chromium.launch({
     executablePath,
     channel: executablePath ? undefined : "chrome",
-    args: ["--disable-gpu", "--disable-accelerated-2d-canvas"],
+    args: ["--proxy-server=direct://"],
   });
   try {
     const context = await browser.newContext({ serviceWorkers: "block" });
