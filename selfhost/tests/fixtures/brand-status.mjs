@@ -12,7 +12,6 @@ function workCadenceCase(width) {
 
 export async function prepareStatusBrowserPage(page) {
   const width = page.viewportSize().width;
-  const allActions = Boolean(process.env.SELFHOST_ALL_PET_ACTIONS) && width === 1236;
   const styled = Boolean(process.env.SELFHOST_BOT_MATERIALS_TEST);
   // 工具短间隙的验收需要控制页面启动时创建的计时器。
   await page.clock.install();
@@ -22,14 +21,14 @@ export async function prepareStatusBrowserPage(page) {
   return browserStateFixture({
     "zcode-locale-preference": "zh-CN",
     "codex-web:conversation-pet-preferences": JSON.stringify({
-      allActions,
+      allActions: false,
       personality: process.env.SELFHOST_ANATOMY_CLOCK_TEST ? workCadenceCase(width).personality : "curious",
       ...(styled ? { material: "fluffy", color: "#c74ef3" } : {}),
     }),
   });
 }
 
-async function verifyFullPetActionRound(page, pet) {
+async function verifyFullPetActionRound(page, pet, startTurn) {
   const catalogue = await page.evaluate(async () => {
     const modulePath = document.querySelector('meta[name="codex-bot-anatomy"]').content;
     const { states, stateDurations } = await import(new URL(modulePath, location.origin + "/"));
@@ -38,9 +37,21 @@ async function verifyFullPetActionRound(page, pet) {
   assert.equal(catalogue.states.length, 53);
   const action = pet.and(page.locator('[data-pet-reaction="spontaneous"]'));
   const played = [];
-  // 采样短动作时固定虚拟时间，避免浏览器操作的耗时吃掉状态的完整窗口。
+  // 前面的布局和活动用例也会消耗空闲动作。先进入真实设置，再从开启全动作的那一刻计数。
+  await page.getByTestId("task-settings-button").click();
+  await page.locator('[data-settings-section-nav="conversationPet"]').click();
+  const allActions = page.getByTestId("bot-studio-allActions");
+  assert.equal(await allActions.getAttribute("aria-checked"), "false");
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   try {
+    await allActions.dispatchEvent("click");
+    assert.equal(await allActions.getAttribute("aria-checked"), "true");
+    await page.getByTestId("settings-back-button").dispatchEvent("click");
+    await page.clock.runFor(500);
+    await pet.locator('[data-bot-engine="anatomy"]').waitFor({ state: "attached" });
+    startTurn();
+    await page.clock.runFor(2_600);
+    await pet.locator('[data-bot-motion="working"]').waitFor();
     for (const _state of catalogue.states) {
       if ((await action.count()) === 0) await page.clock.fastForward(56_000);
       await page.clock.runFor(80);
@@ -195,7 +206,9 @@ export async function verifyBotStatus(page, pet, emit) {
       items: [{ ...activityUser, id: "bot-work-cadence-user", content: [{ type: "text", text: "检查桌宠动作过渡" }] }],
     }));
   }
-  emit({ type: "turn.started", turn: activityTurn });
+  const startTurn = () => emit({ type: "turn.started", turn: activityTurn });
+  if (fullRound && anatomyEnabled) await verifyFullPetActionRound(page, pet, startTurn);
+  else startTurn();
   await workingPet.waitFor();
   await pet.locator("[data-bot-mirrored]").waitFor();
   await workingLine.locator('[data-codex-bot="working"]').waitFor();
@@ -207,7 +220,6 @@ export async function verifyBotStatus(page, pet, emit) {
       await verifyPaintedBots(pet, "fluffy", 1, "#c74ef3");
     }
     if (fullRound) {
-      await verifyFullPetActionRound(page, pet);
       await page.clock.fastForward(56_000);
       await pet.and(page.locator('[data-pet-reaction="spontaneous"]')).waitFor();
     }
