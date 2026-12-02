@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
+import { withPetRoll } from "./brand-cadence.mjs";
 import { verifyAnatomyMotion } from "./brand-motion.mjs";
 import { verifyPaintedBots } from "./brand-materials.mjs";
 import { browserStateFixture } from "./browser-state.mjs";
 
+function workCadenceCase(width) {
+  if (width === 390) return { personality: "playful", midpoint: 20_000 };
+  if (width === 1480) return { personality: "calm", midpoint: 97_500 };
+  return { personality: "curious", midpoint: 45_000 };
+}
+
 export async function prepareStatusBrowserPage(page) {
-  const allActions = Boolean(process.env.SELFHOST_ALL_PET_ACTIONS);
+  const width = page.viewportSize().width;
+  const allActions = Boolean(process.env.SELFHOST_ALL_PET_ACTIONS) && width === 1236;
   const styled = Boolean(process.env.SELFHOST_BOT_MATERIALS_TEST);
   // 工具短间隙的验收需要控制页面启动时创建的计时器。
   await page.clock.install();
@@ -15,6 +23,7 @@ export async function prepareStatusBrowserPage(page) {
     "zcode-locale-preference": "zh-CN",
     "codex-web:conversation-pet-preferences": JSON.stringify({
       allActions,
+      personality: process.env.SELFHOST_ANATOMY_CLOCK_TEST ? workCadenceCase(width).personality : "curious",
       ...(styled ? { material: "fluffy", color: "#c74ef3" } : {}),
     }),
   });
@@ -33,7 +42,7 @@ async function verifyFullPetActionRound(page, pet) {
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   try {
     for (const _state of catalogue.states) {
-      if ((await action.count()) === 0) await page.clock.fastForward(41_000);
+      if ((await action.count()) === 0) await page.clock.fastForward(56_000);
       await page.clock.runFor(80);
       const { motion, drawing, reaction } = await pet.evaluate((node) => {
         const svg = node.querySelector('[data-bot-engine="anatomy"]');
@@ -85,6 +94,7 @@ async function verifyWorkCadence(page, pet, workingLine, emit, turn) {
 
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   try {
+    const startedAt = await page.evaluate(() => performance.now());
     emit({ type: "turn.started", turn });
     await page.clock.runFor(100);
     await assertSharedMotion("progress");
@@ -109,9 +119,17 @@ async function verifyWorkCadence(page, pet, workingLine, emit, turn) {
     await page.clock.runFor(850);
     await assertSharedMotion("working");
 
+    if (process.env.SELFHOST_ANATOMY_CLOCK_TEST) {
+      const { personality, midpoint } = workCadenceCase(page.viewportSize().width);
+      const elapsed = (await page.evaluate(() => performance.now())) - startedAt;
+      await page.clock.fastForward(midpoint - elapsed - 250);
+      assert.equal(await pet.getAttribute("data-pet-reaction"), null, personality + " before its work opportunity");
+      await page.clock.fastForward(500);
+      assert.equal(await pet.getAttribute("data-pet-reaction"), "spontaneous", personality + " kept the opportunity across tool changes");
+      assert.equal(await lineAvatar.getAttribute("data-bot-motion"), "working", "Work row continues its real activity");
+    }
     const approval = await start("approval");
     await page.clock.runFor(250);
-    await assertSharedMotion("working");
     const requestId = 241;
     emit({ type: "timeline.item.upsert", item: {
       ...approval,
@@ -171,11 +189,11 @@ export async function verifyBotStatus(page, pet, emit) {
   const styled = anatomyEnabled && process.env.SELFHOST_BOT_MATERIALS_TEST;
   const workingLine = page.locator("[data-chat-loading-icon]");
   if (anatomyEnabled) {
-    await verifyWorkCadence(page, pet, workingLine, emit, {
+    await withPetRoll(page, () => verifyWorkCadence(page, pet, workingLine, emit, {
       ...activityTurn,
       id: "bot-work-cadence-fixture",
       items: [{ ...activityUser, id: "bot-work-cadence-user", content: [{ type: "text", text: "检查桌宠动作过渡" }] }],
-    });
+    }));
   }
   emit({ type: "turn.started", turn: activityTurn });
   await workingPet.waitFor();
@@ -190,12 +208,14 @@ export async function verifyBotStatus(page, pet, emit) {
     }
     if (fullRound) {
       await verifyFullPetActionRound(page, pet);
-      await page.clock.fastForward(41_000);
+      await page.clock.fastForward(56_000);
       await pet.and(page.locator('[data-pet-reaction="spontaneous"]')).waitFor();
     }
     if (process.env.SELFHOST_ANATOMY_CLOCK_TEST && !fullRound) {
-      await page.clock.fastForward(27_000);
-      await pet.and(page.locator('[data-pet-reaction="spontaneous"]')).waitFor();
+      await withPetRoll(page, async () => {
+        await page.clock.fastForward(workCadenceCase(page.viewportSize().width).midpoint * 2);
+        await pet.and(page.locator('[data-pet-reaction="spontaneous"]')).waitFor();
+      });
       await workingLine.locator('[data-bot-motion="working"]').waitFor();
     }
   }
@@ -248,7 +268,9 @@ export async function verifyBotStatus(page, pet, emit) {
   if (anatomyEnabled) {
     await pet.locator('[data-bot-engine="anatomy"][data-bot-motion="thinking"]').waitFor();
     assert.equal(await pet.and(page.locator('[data-pet-reaction="spontaneous"]')).count(), 0);
-    await page.locator('[data-summary-leading-icon][data-bot-motion="curious"]').waitFor();
+    await page.clock.fastForward(3_200);
+    assert.equal(await thinking.getAttribute("data-bot-motion"), "thinking", "Thinking has no fixed three-second curious interlude");
+    assert.equal(await workingPet.getAttribute("data-bot-motion"), "thinking");
   }
   const completedReasoning = {
     ...reasoningItem,
@@ -332,10 +354,10 @@ export async function verifyBotStatus(page, pet, emit) {
       try {
         await page.clock.fastForward(90_000);
         await pet.locator('[data-bot-motion="sleeping"]').waitFor();
-        await page.clock.fastForward(23_000);
+        await page.clock.fastForward(25_100);
         await pet.locator('[data-bot-motion="waking"]').waitFor();
         await page.clock.fastForward(1_800);
-        await page.clock.fastForward(23_000);
+        await page.clock.fastForward(25_100);
         await pet.and(page.locator('[data-pet-reaction="spontaneous"]')).waitFor();
       } finally {
         await page.clock.resume();
@@ -375,6 +397,13 @@ async function verifyStartup(page, origin, reducedMotion) {
     const splash = page.locator("#zcode-boot-screen");
     await splash.waitFor();
     const anatomy = (await page.locator('meta[name="codex-bot-anatomy"]').count()) === 1;
+    if (await page.locator('meta[name="codex-bot-baked"]').count()) {
+      // 正式资源包等外观恢复才显宠物。主包被本用例拦住时先验隐藏，再模拟真实的外观投影。
+      const mark = splash.locator(".zcode-boot-loading__mark");
+      assert.equal(await mark.evaluate((node) => getComputedStyle(node).opacity), "0");
+      assert.equal(await mark.locator("svg").count(), 0);
+      await page.evaluate(() => { document.documentElement.dataset.codexBotMaterial = "flat"; });
+    }
     if (anatomy) {
       const mark = splash.locator('[data-bot-engine="anatomy"]');
       await mark.waitFor();

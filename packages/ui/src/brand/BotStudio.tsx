@@ -1,6 +1,7 @@
-import { useState } from "react";
-import { useBotAnatomy } from "./anatomyPlayer.js";
+import { useRef, useState } from "react";
+import { useBotAnatomy, type AnatomyProfile } from "./anatomyPlayer.js";
 import { BotAvatar } from "./BotAvatar.js";
+import { usePetBehavior } from "./usePetBehavior.js";
 import { BotStateGallery } from "./BotStateGallery.js";
 import { chineseShapeNames } from "./botStateGuide.js";
 import {
@@ -17,10 +18,42 @@ import {
 
 const option = "rounded-lg border border-border text-ui-sm transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring aria-pressed:border-brand aria-pressed:bg-accent";
 
+function AppearancePreview({ preferences, profile, format }: Pick<BotStudioProps, "preferences" | "format"> & {
+  profile: AnatomyProfile | null;
+}) {
+  const button = useRef<HTMLButtonElement>(null);
+  const { cue, interact } = usePetBehavior(button, profile, "idle", undefined, null, null, preferences);
+  return (
+    <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-border bg-background-alt p-4">
+      <button
+        ref={button}
+        type="button"
+        data-testid="bot-studio-avatar"
+        data-pet-reaction={cue?.reaction}
+        className="flex min-h-36 w-full items-center justify-center rounded-xl focus-visible:outline-2 focus-visible:outline-ring"
+        aria-label={format("poke")}
+        disabled={!preferences.clickReactions}
+        onClick={() => interact.current?.()}
+      >
+        <BotAvatar
+          animated
+          motion={cue?.motion ?? "idle"}
+          followPointer={preferences.followPointer}
+          mirrored={preferences.facing === "mirrored"}
+          shape={preferences.shape}
+          renderSize={144}
+          scale={BOT_SIZES[preferences.size]}
+          className="size-36"
+        />
+      </button>
+      <span className="text-ui-caption text-foreground-subtle">{format("livePreview")}</span>
+    </div>
+  );
+}
+
 export function BotStudio({ preferences, scrollRoot, onChange, locale, format }: BotStudioProps) {
   const profile = useBotAnatomy();
   const [gallery, setGallery] = useState(false);
-  const [poke, setPoke] = useState(0);
   const shapes: readonly BotShape[] = profile?.shapes ?? ["sphere"];
 
   return (
@@ -58,27 +91,7 @@ export function BotStudio({ preferences, scrollRoot, onChange, locale, format }:
         />
       ) : (
         <div className="grid gap-5 lg:grid-cols-[minmax(11rem,0.8fr)_minmax(0,1.4fr)]">
-          <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-border bg-background-alt p-4">
-            <button
-              type="button"
-              data-testid="bot-studio-avatar"
-              className="flex min-h-36 w-full items-center justify-center rounded-xl focus-visible:outline-2 focus-visible:outline-ring"
-              aria-label={format("poke")}
-              onClick={() => setPoke((value) => value + 1)}
-            >
-              <BotAvatar
-                animated
-                followPointer={preferences.followPointer}
-                mirrored={preferences.facing === "mirrored"}
-                shape={preferences.shape}
-                renderSize={144}
-                scale={BOT_SIZES[preferences.size]}
-                pokeCount={poke}
-                className="size-36"
-              />
-            </button>
-            <span className="text-ui-caption text-foreground-subtle">{format("livePreview")}</span>
-          </div>
+          <AppearancePreview profile={profile} preferences={preferences} format={format} />
           <div className="min-w-0 space-y-4">
             <fieldset className="min-w-0">
               <legend className="mb-2 text-ui-sm font-medium">{format("shape")}</legend>

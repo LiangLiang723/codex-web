@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { verifyPreviewCadence, withPetRoll } from "./brand-cadence.mjs";
 import { waitForBrowserStateWrite } from "./browser-state.mjs";
 import { verifyMaterialOptions, verifyPaintedBots, verifySavedMaterial } from "./brand-materials.mjs";
 
@@ -45,6 +46,7 @@ export async function verifyAnatomyMotion(avatar) {
 export async function verifyMotionPreview(page, activate, materialRequests) {
   const studio = page.getByTestId("conversation-pet-studio");
   const preview = studio.getByTestId("bot-studio-avatar");
+  if (process.env.SELFHOST_ANATOMY_CLOCK_TEST) await verifyPreviewCadence(page, studio);
   const picks = studio.locator("[data-pet-shape-option]");
   await picks.first().waitFor();
   assert.equal(await picks.count(), 25);
@@ -131,8 +133,10 @@ export async function verifyPetPresence(page, pet, editor, activate) {
   const pose = (motion) => pet.locator(`[data-bot-engine="anatomy"][data-bot-motion="${motion}"]`);
   assert.equal(await pet.locator("[data-bot-mirrored]").count(), 0, "The centered draft uses the original facing");
   if (process.env.SELFHOST_ANATOMY_CLOCK_TEST && page.viewportSize().width > 600) {
-    await page.clock.fastForward(18_000);
-    await pet.and(page.locator('[data-pet-reaction="spontaneous"]')).waitFor();
+    await withPetRoll(page, async () => {
+      await page.clock.fastForward(26_000);
+      await pet.and(page.locator('[data-pet-reaction="spontaneous"]')).waitFor();
+    });
     await page.clock.fastForward(85_000);
     await pose("sleeping").waitFor();
     await pet.getByRole("button").hover();

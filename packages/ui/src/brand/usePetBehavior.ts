@@ -4,6 +4,8 @@ import type { AnatomyProfile } from "./anatomyPlayer.js";
 import type { ConversationPetActivity, ConversationPetProps } from "./contract.js";
 import {
   choosePetGesture,
+  gesturesForActivity,
+  isPetWorkActivity,
   petGestures,
   petTiming,
   randomPetDelay,
@@ -19,20 +21,13 @@ interface DisplayedCue {
   reaction?: PetReaction;
 }
 
-const priorityActivities = new Set<ConversationPetActivity>([
-  "sending",
-  "loading",
-  "waiting",
-  "blocked",
-]);
-
 export function usePetBehavior(
-  pet: RefObject<HTMLDivElement | null>,
+  pet: RefObject<HTMLElement | null>,
   anatomy: AnatomyProfile | null,
   activity: ConversationPetProps["activity"],
   completion: ConversationPetProps["completion"],
   conversationKey: ConversationPetProps["conversationKey"],
-  onComposerActivity: ConversationPetProps["onComposerActivity"],
+  onComposerActivity: ConversationPetProps["onComposerActivity"] | null,
   { idleMotion, clickReactions, personality, spontaneous, allActions }: ConversationPetProps["preferences"],
 ) {
   const [displayed, setDisplayed] = useState<DisplayedCue | null>(null);
@@ -40,6 +35,12 @@ export function usePetBehavior(
   const emotion = useRef<{ kind: PetEmotion; until: number }>({ kind: "settled", until: 0 });
   const previousGesture = useRef<string | undefined>(undefined);
   const remainingActions = useRef<string[]>([]);
+  const pendingWork = useRef<{
+    conversationKey: ConversationPetProps["conversationKey"];
+    personality: ConversationPetProps["preferences"]["personality"];
+    allActions: boolean;
+    at: number;
+  } | null>(null);
   const interact = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -54,7 +55,13 @@ export function usePetBehavior(
     };
 
     const pane = pet.current?.parentElement;
-    if (!allActions) remainingActions.current = [];
+    const pending = pendingWork.current;
+    pendingWork.current = null;
+    if (!sameConversation) {
+      previousGesture.current = undefined;
+      emotion.current = { kind: "settled", until: 0 };
+    }
+    if (!allActions || !sameConversation) remainingActions.current = [];
     if (!anatomy || !pane) {
       setDisplayed(null);
       return;
@@ -64,14 +71,20 @@ export function usePetBehavior(
 
     const media = window.matchMedia("(prefers-reduced-motion: reduce)");
     const timing = petTiming[personality];
-    const ambientAllowed = spontaneous && (idle ? idleMotion : !priorityActivities.has(activity));
+    const ambientAllowed = spontaneous && (idle ? idleMotion : isPetWorkActivity(activity));
     const ambientDelay = idle ? timing.idle : timing.active;
     let timer = 0;
     let currentMotion: string | null = null;
     let playing = false;
     let lastPresence = now;
     let sleepAt = idle && idleMotion ? now + randomPetDelay(timing.sleep) : Infinity;
-    let ambientAt = ambientAllowed ? now + randomPetDelay(ambientDelay) : Infinity;
+    let ambientAt = Infinity;
+    if (ambientAllowed) {
+      // 工具切换会重建活动订阅，但同轮工作中已经等待的时间仍然有效。
+      const carry = !idle && pending && pending.conversationKey === conversationKey &&
+        pending.personality === personality && pending.allActions === allActions;
+      ambientAt = carry ? pending.at : now + randomPetDelay(ambientDelay);
+    }
 
     const show = (motion: string | null, reaction?: PetReaction) => {
       currentMotion = motion;
@@ -127,8 +140,12 @@ export function usePetBehavior(
         return;
       }
       if (time >= ambientAt) {
-        const choices = idle ? petGestures.idle : petGestures.active;
         const fullRound = fullCatalogue.length > 0;
+        if (!fullRound && Math.random() < 0.2) {
+          resume();
+          return;
+        }
+        const choices = gesturesForActivity(activity);
         if (fullRound && remainingActions.current.length === 0) {
           remainingActions.current = [...fullCatalogue];
         }
@@ -136,12 +153,12 @@ export function usePetBehavior(
           ? remainingActions.current.map((motion) => {
               const affinity = choices.find((item) => item.motion === motion) ??
                 petGestures.touch.find((item) => item.motion === motion);
-              return { ...affinity, motion, duration: stateDurations?.[motion] ?? affinity?.duration ?? 4_000 };
+              return { ...affinity, motion, duration: affinity?.duration ?? 4_000 };
             })
           : choices;
         const gesture = choosePetGesture(candidates, personality, mood(), previousGesture.current);
         previousGesture.current = gesture.motion;
-        play(gesture.motion, gesture.duration, "spontaneous", () => {
+        play(gesture.motion, stateDurations?.[gesture.motion] ?? gesture.duration, "spontaneous", () => {
           // 被真实会话活动打断的动作仍留在当轮，等下一次自主播放机会。
           if (fullRound) {
             remainingActions.current = remainingActions.current.filter((motion) => motion !== gesture.motion);
@@ -169,10 +186,12 @@ export function usePetBehavior(
       resume();
     };
     if (idle) {
-      onComposerActivity.current = () => {
-        resetSleep();
-        play("listening", 1_600, "session");
-      };
+      if (onComposerActivity) {
+        onComposerActivity.current = () => {
+          resetSleep();
+          play("listening", 1_600, "session");
+        };
+      }
       interact.current = clickReactions
         ? () => {
             resetSleep();
@@ -222,7 +241,10 @@ export function usePetBehavior(
     media.addEventListener("change", visibilityChanged);
     return () => {
       interact.current = null;
-      onComposerActivity.current = null;
+      if (onComposerActivity) onComposerActivity.current = null;
+      if (!idle && ambientAllowed && !playing && canMove()) {
+        pendingWork.current = { conversationKey, personality, allActions, at: ambientAt };
+      }
       window.clearTimeout(timer);
       pane.removeEventListener("pointermove", presence);
       pane.removeEventListener("focusin", presence);

@@ -1,26 +1,9 @@
 import { createContext, useContext, useEffect, useEffectEvent, useMemo, useState, type ReactNode } from "react";
 import type { ConversationPetActivity } from "./contract.js";
+import { isPetWorkActivity } from "./petPersonality.js";
 
-interface MotionStep {
-  motion: string;
-  duration?: number;
-}
-
-const sequences: Partial<Record<ConversationPetActivity, MotionStep[]>> = {
-  working: [{ motion: "progress", duration: 2_400 }, { motion: "working" }],
-  reading: [{ motion: "reading", duration: 3_800 }, { motion: "curious", duration: 2_100 }],
-  thinking: [{ motion: "thinking", duration: 3_000 }, { motion: "curious", duration: 2_400 }],
-  streaming: [{ motion: "streaming", duration: 9_500 }, { motion: "receiving", duration: 1_500 }],
-  running: [{ motion: "running", duration: 4_500 }, { motion: "progress", duration: 2_400 }],
-  computing: [{ motion: "computing", duration: 4_500 }, { motion: "progress", duration: 2_400 }],
-  controlling: [{ motion: "controlling", duration: 4_500 }, { motion: "progress", duration: 2_400 }],
-  coding: [{ motion: "coding", duration: 3_600 }, { motion: "writing", duration: 2_800 }],
-  writing: [{ motion: "writing", duration: 3_800 }, { motion: "coding", duration: 2_800 }],
-  searching: [{ motion: "searching", duration: 4_800 }, { motion: "curious", duration: 1_900 }],
-  spawning: [{ motion: "spawning", duration: 2_400 }, { motion: "working", duration: 3_800 }],
-  waiting: [{ motion: "waiting", duration: 4_500 }, { motion: "idle", duration: 3_000 }],
-};
-
+// 工作行展示会话事实。可选动作由桌宠统一抽取，避免两套计时器叠加切换。
+const WORK_INTRO_MS = 2_400;
 const WORK_ACTIVITY_STABLE_MS = 900;
 
 interface ActivityPlayback {
@@ -28,11 +11,6 @@ interface ActivityPlayback {
   activity: ConversationPetActivity;
   hasWorked: boolean;
   playIntro: boolean;
-  step: number;
-}
-
-function isWorkActivity(activity: ConversationPetActivity) {
-  return activity !== "waiting" && sequences[activity] !== undefined;
 }
 
 function startPlayback(scope: string, activity: ConversationPetActivity, previous?: ActivityPlayback): ActivityPlayback {
@@ -40,13 +18,16 @@ function startPlayback(scope: string, activity: ConversationPetActivity, previou
   return {
     scope,
     activity,
-    hasWorked: isWorkActivity(activity) || (activity === "blocked" && continuedWork),
+    hasWorked: isPetWorkActivity(activity) || (activity === "blocked" && continuedWork),
     playIntro: activity === "working" && !continuedWork,
-    step: 0,
   };
 }
 
-const context = createContext<{ activity: ConversationPetActivity; motion: string } | null>(null);
+const context = createContext<{
+  activity: ConversationPetActivity;
+  shownActivity: ConversationPetActivity;
+  motion: string;
+} | null>(null);
 
 export function BotActivityProvider({
   enabled,
@@ -64,15 +45,12 @@ export function BotActivityProvider({
   const matchesActivity = sameScope && playback.activity === activity;
   // 短工具之间的通用工作是投影间隙。保留正在播放的动作，避免进度环和工具姿态反复重播。
   const waitForWorkActivity = enabled && sameScope && !matchesActivity &&
-    isWorkActivity(playback.activity) && isWorkActivity(activity);
+    isPetWorkActivity(playback.activity) && isPetWorkActivity(activity);
   const keepPlayback = matchesActivity || waitForWorkActivity;
   const current = keepPlayback ? playback : startPlayback(scope, activity, playback);
-  const sequence = enabled && (current.activity !== "working" || current.playIntro)
-    ? sequences[current.activity]
-    : undefined;
-  const frame = sequence?.[current.step];
-  const motion = frame?.motion ?? current.activity;
-  const duration = frame?.duration;
+  const showIntro = enabled && current.playIntro;
+  const shownActivity = current.activity;
+  const motion = showIntro ? "progress" : shownActivity;
 
   const acceptActivity = useEffectEvent((nextScope: string, nextActivity: ConversationPetActivity) => {
     if (!enabled || scope !== nextScope || activity !== nextActivity) return;
@@ -105,7 +83,7 @@ export function BotActivityProvider({
   }, [activity, enabled, matchesActivity, scope, waitForWorkActivity]);
 
   useEffect(() => {
-    if (!keepPlayback || !sequence || duration === undefined) return;
+    if (!keepPlayback || !showIntro) return;
     const media = window.matchMedia("(prefers-reduced-motion: reduce)");
     let timer = 0;
     const schedule = () => {
@@ -113,9 +91,9 @@ export function BotActivityProvider({
       if (document.hidden || media.matches) return;
       timer = window.setTimeout(() => {
         setPlayback((previous) => previous === playback
-          ? { ...previous, step: (previous.step + 1) % sequence.length }
+          ? { ...previous, playIntro: false }
           : previous);
-      }, duration);
+      }, WORK_INTRO_MS);
     };
     schedule();
     document.addEventListener("visibilitychange", schedule);
@@ -125,9 +103,9 @@ export function BotActivityProvider({
       document.removeEventListener("visibilitychange", schedule);
       media.removeEventListener("change", schedule);
     };
-  }, [duration, keepPlayback, playback, sequence]);
+  }, [keepPlayback, playback, showIntro]);
 
-  const value = useMemo(() => ({ activity, motion }), [activity, motion]);
+  const value = useMemo(() => ({ activity, shownActivity, motion }), [activity, shownActivity, motion]);
   return <context.Provider value={enabled ? value : null}>{children}</context.Provider>;
 }
 

@@ -762,7 +762,7 @@ try {
         isMobile: width === 390,
         hasTouch: width === 390,
       });
-      if (process.env.SELFHOST_ANATOMY_CLOCK_TEST && width > 600) await page.clock.install();
+      if (process.env.SELFHOST_ANATOMY_CLOCK_TEST) await page.clock.install();
       page.setDefaultTimeout(10000);
       try {
         await verify(page, origin);

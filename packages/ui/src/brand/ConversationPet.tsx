@@ -20,11 +20,11 @@ export function ConversationPet({
   const anatomy = useBotAnatomy();
   const hasAnatomy = Boolean(anatomy);
   const [autoMirrored, setAutoMirrored] = useState(false);
-  const activityMotion = useBotActivity()?.motion;
+  const playback = useBotActivity();
   const { cue, interact } = usePetBehavior(
     petRef,
     anatomy,
-    activity,
+    playback?.shownActivity ?? activity,
     completion,
     conversationKey,
     onComposerActivity,
@@ -171,7 +171,7 @@ export function ConversationPet({
         <BotAvatar
           className="size-full"
           mood={working ? "working" : "idle"}
-          motion={cue?.motion ?? activityMotion ?? activity}
+          motion={cue?.motion ?? playback?.motion ?? activity}
           animated
           followPointer={preferences.followPointer}
           mirrored={preferences.facing === "mirrored" || (preferences.facing === "auto" && autoMirrored)}

@@ -1,4 +1,4 @@
-import type { BotPersonality } from "./contract.js";
+import type { BotPersonality, ConversationPetActivity } from "./contract.js";
 
 export type PetEmotion = "settled" | "cheerful" | "wary";
 
@@ -10,9 +10,9 @@ interface PetGesture {
 }
 
 export const petTiming = {
-  curious: { idle: [7_500, 14_500], active: [14_000, 26_000], sleep: [57_000, 73_000] },
-  playful: { idle: [5_000, 10_500], active: [10_500, 22_000], sleep: [66_000, 82_000] },
-  calm: { idle: [12_500, 22_000], active: [23_000, 40_000], sleep: [50_000, 65_000] },
+  curious: { idle: [15_000, 25_000], active: [35_000, 55_000], sleep: [57_000, 73_000] },
+  playful: { idle: [6_000, 12_000], active: [15_000, 25_000], sleep: [66_000, 82_000] },
+  calm: { idle: [30_000, 45_000], active: [75_000, 120_000], sleep: [50_000, 65_000] },
 } as const;
 
 export const petGestures = {
@@ -48,6 +48,27 @@ export const petGestures = {
     { motion: "celebrate", duration: 6_300, personality: "playful", emotion: "cheerful" },
   ],
 } satisfies Record<string, readonly PetGesture[]>;
+
+const priorityActivities = new Set<ConversationPetActivity>(["sending", "loading", "waiting", "blocked"]);
+
+export function isPetWorkActivity(activity: ConversationPetActivity) {
+  return activity !== "idle" && !priorityActivities.has(activity);
+}
+
+const progressGesture = { motion: "progress", duration: 4_000 };
+const activityGestures: Partial<Record<ConversationPetActivity, PetGesture>> = {
+  running: progressGesture,
+  computing: progressGesture,
+  controlling: progressGesture,
+  streaming: { motion: "receiving", duration: 4_000 },
+  coding: { motion: "writing", duration: 4_000 },
+};
+
+export function gesturesForActivity(activity: ConversationPetActivity): readonly PetGesture[] {
+  if (activity === "idle") return petGestures.idle;
+  const extra = activityGestures[activity];
+  return extra ? [...petGestures.active, extra] : petGestures.active;
+}
 
 export function randomPetDelay([min, max]: readonly [number, number]) {
   return min + Math.random() * (max - min);
