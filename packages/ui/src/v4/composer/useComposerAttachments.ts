@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { registerImageComposerTarget } from "@/image-preview-editor/index.js";
 import { toast } from "@/components/ui/toast.js";
 import { nanoid } from "nanoid";
-import type { AttachmentRef } from "@zcode/shared/zcode-protocol-v4";
+import { PROTOCOL_V4_LIMITS, type AttachmentRef } from "@zcode/shared/zcode-protocol-v4";
 import { WORKSPACE_FILE_DRAG_MIME } from "@/lib/workspaceFileDrag.js";
 import {
   MAX_CHAT_ATTACHMENTS,
@@ -13,6 +13,7 @@ import {
   createChatComposerAttachment,
   createChatComposerPathAttachment,
   createClipboardTextAttachmentFilenameForDate,
+  createClipboardTextComposerAttachment,
   createClipboardTextPathComposerAttachment,
   formatAttachmentSize,
   revokeChatComposerAttachment,
@@ -828,11 +829,27 @@ export function useComposerAttachments(
       event.stopPropagation?.();
       void (async () => {
         try {
-          const attachment = await platform.createTempTextAttachment?.({
+          if (!platform.createTempTextAttachment) {
+            // 自托管 Web 没有桌面宿主路径，由当前草稿的上传队列把浏览器 File 交给选中的主机。
+            const attachment = createClipboardTextComposerAttachment(text);
+            const maxBytes = PROTOCOL_V4_LIMITS.attachmentMaxBytes;
+            if (attachment.sizeBytes > maxBytes) {
+              revokeChatComposerAttachment(attachment);
+              setAttachmentError(
+                intl.formatMessage(
+                  { id: "chat.attachments.maxFileSize" },
+                  { sizeMb: maxBytes / (1024 * 1024) },
+                ),
+              );
+              return;
+            }
+            addPreparedAttachments([attachment]);
+            return;
+          }
+          const attachment = await platform.createTempTextAttachment({
             text,
             filename: createClipboardTextAttachmentFilenameForDate(),
           });
-          if (!attachment) throw new Error("当前平台不支持临时文本附件");
           addPreparedAttachments([createClipboardTextPathComposerAttachment(text, attachment)]);
         } catch (error) {
           logger.warn("[v4-composer-attachments] 创建粘贴文本临时附件失败", error);

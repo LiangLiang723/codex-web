@@ -422,6 +422,18 @@ export async function serializeChatComposerAttachment(
     };
   }
 
+  if (attachment.sourceKind === "clipboard-text") {
+    // 普通文本附件的预览读取会截断内容，网页粘贴应把完整的 UTF-8 文件交给上传事务。
+    return {
+      kind: "file",
+      filename: attachment.filename,
+      mimeType,
+      sizeBytes: attachment.sizeBytes,
+      sourceKind: attachment.sourceKind,
+      dataBase64: await readAttachmentBase64(attachment),
+    };
+  }
+
   const textContent =
     attachment.file && isTextLikeAttachment(attachment)
       ? await readAttachmentText(attachment.file)

@@ -19,6 +19,7 @@ const externalUrl = `https://history-image.invalid/${externalName}?fixture=1`;
 const draftName = "web-image.png";
 const nativePath = `/tmp/${nativeName}`;
 const uploadedPath = `/fixture-attachments/${draftName}`;
+const uploadedTextPath = "/fixture-attachments/pasted.txt";
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR4nGNgaPjwH4xhDABQ1Am9Enjc5wAAAABJRU5ErkJggg==",
   "base64",
@@ -78,7 +79,7 @@ const thread = (id) => ({
   status: { type: "idle" },
 });
 
-async function fixture(page, origin) {
+async function fixture(page, origin, uploadPath = uploadedPath) {
   const commands = [];
   const uploads = [];
   const fileReads = [];
@@ -97,9 +98,10 @@ async function fixture(page, origin) {
         host: url.searchParams.get("hostId"),
         body: request.postDataBuffer(),
         auth: request.headers().authorization,
+        contentType: request.headers()["content-type"],
       });
       await commit.promise;
-      return route.fulfill({ json: { files: [{ path: uploadedPath }] } });
+      return route.fulfill({ json: { files: [{ path: uploadPath }] } });
     }
     const body = request.postDataJSON();
     if (url.pathname === "/api/selfhost/workspace" && body?.channel === "file") {
@@ -284,6 +286,86 @@ async function verifyDraftUpload(page, origin) {
   await verifyThumbnail(page, draftName);
 }
 
+async function pastePlainText(editor, text) {
+  await editor.focus();
+  await editor.evaluate((element, value) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", value);
+    element.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+    );
+  }, text);
+}
+
+async function verifyPastedText(page, origin) {
+  const { commands, uploads, commit } = await fixture(page, origin, uploadedTextPath);
+  await page.goto(workspaceUrl(origin));
+  const mobile = page.viewportSize().width < 600;
+  if (mobile) await page.getByTestId("task-new-button").click();
+  const send = page.getByTestId("v4-composer-send");
+  const editor = page.locator('.chat-composer-region [data-lexical-editor="true"]');
+  const chip = page.locator('[data-composer-attachment-kind="file"]');
+  const threshold = 15 * 1024;
+  const shortText = "短".repeat(threshold - 1);
+  await pastePlainText(editor, shortText);
+  assert.equal(await editor.textContent(), shortText);
+  assert.equal(await chip.count(), 0);
+
+  await editor.fill("");
+  const prompt = mobile ? "" : "请读取我粘贴的文本。";
+  if (prompt) await pastePlainText(editor, prompt);
+  const prefix = "\uFEFF中文🙂\r\n下一行\n";
+  const suffix = "\r最后一行";
+  // 手机验证阈值等号；桌面验证跨上传分片的完整文本，覆盖预览截断与 UTF-8 字节保真。
+  const size = mobile ? threshold : 150_000;
+  const pasted = prefix + "文".repeat(size - prefix.length - suffix.length) + suffix;
+  await pastePlainText(editor, pasted);
+
+  try {
+    const committing = page.getByRole("status", { name: "正在完成上传" });
+    const readError = page.getByText(/读取附件失败/);
+    await committing.or(readError).waitFor();
+    if (await readError.isVisible()) assert.fail(await readError.innerText());
+    const chipText = await chip.innerText();
+    assert(chipText.includes("粘贴文本"));
+    assert(chipText.includes("4 行"));
+    assert.equal(await editor.textContent(), prompt);
+    assert(await send.isDisabled());
+    assert.equal(commands.filter(({ type }) => type === "thread.start").length, 0);
+  } finally {
+    commit.resolve();
+  }
+
+  await send.click();
+  await page.waitForURL((url) => url.searchParams.get("thread") === newThreadId);
+  assert.equal(uploads.length, 1);
+  const [upload] = uploads;
+  assert.equal(upload.host, String(hostId));
+  assert.equal(upload.auth, "Bearer image-fixture");
+  const multipart = await new Response(upload.body, {
+    headers: { "content-type": upload.contentType },
+  }).formData();
+  const textFile = multipart.get("files");
+  assert(textFile instanceof File);
+  assert.match(textFile.name, /^pasted-text-.*\.txt$/u);
+  assert.equal(textFile.type, "text/plain");
+  assert.equal(textFile.size, Buffer.byteLength(pasted));
+  assert(Buffer.from(await textFile.arrayBuffer()).equals(Buffer.from(pasted)));
+  const turns = commands.filter(({ type }) => type === "turn.start");
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].hostId, hostId);
+  assert.equal(turns[0].text, prompt);
+  assert.deepEqual(turns[0].files, [
+    {
+      path: uploadedTextPath,
+      name: textFile.name,
+      mimeType: "text/plain",
+      size: textFile.size,
+      isImage: false,
+    },
+  ]);
+}
+
 async function verifyNativeHistory(page, origin) {
   const { fileReads } = await fixture(page, origin);
   await page.addInitScript(() => {
@@ -374,7 +456,7 @@ try {
   const failures = [];
   try {
     for (const width of [1480, 390]) {
-      for (const verify of [verifyDraftUpload, verifyNativeHistory]) {
+      for (const verify of [verifyDraftUpload, verifyPastedText, verifyNativeHistory]) {
         const page = await browser.newPage({
           viewport: { width, height: 900 },
           isMobile: width < 600,
@@ -393,7 +475,7 @@ try {
   } finally {
     await browser.close();
   }
-  if (failures.length) throw new AggregateError(failures, "Self-hosted image checks failed");
+  if (failures.length) throw new AggregateError(failures, "Self-hosted attachment checks failed");
 } finally {
   await server?.close();
   if (outDir) await rm(outDir, { recursive: true, force: true });

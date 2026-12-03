@@ -33,10 +33,9 @@ export function createWebPlatform(options?: {
     selectFile: () => Promise.resolve(null),
     selectFiles: () => Promise.resolve([]),
     getPathForFile: () => null,
-    createTempTextAttachment: (payload) =>
-      platformProxy
-        ? platformProxy.requestPlatformMethod("createTempTextAttachment", payload)
-        : Promise.reject(new Error("Temporary text attachments require a desktop host")),
+    createTempTextAttachment: platformProxy
+      ? (payload) => platformProxy.requestPlatformMethod("createTempTextAttachment", payload)
+      : undefined,
     onRemoteConnectionLog: () => () => {},
     onRemoteSessionClosed: () => () => {},
     // Web 端无多窗口管理
