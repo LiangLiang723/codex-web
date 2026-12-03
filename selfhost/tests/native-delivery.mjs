@@ -23,6 +23,7 @@ try {
     const result = await page.evaluate(async () => {
       const { SessionBridge } = await import("/src/selfhost/sessionBridge.ts");
       const { projectThread } = await import("/src/selfhost/threadProjection.ts");
+      const { nativeUserInputItems } = await import("/src/selfhost/nativeTurnInput.ts");
       const threadId = "original-native-thread";
       const cwd = "/delivery-fixture";
       const commandId = crypto.randomUUID();
@@ -187,7 +188,10 @@ try {
               {
                 id: "native-queue",
                 clientUserMessageId: "queue-command",
-                input: [{ type: "text", text: "Queued" }],
+                input: nativeUserInputItems({
+                  text: "Queued",
+                  files: [{ name: "report.zip", path: "/delivery-fixture/report.zip" }],
+                }),
               },
             ],
           },
@@ -291,6 +295,10 @@ try {
     assert.equal(result.confirmed.results[1].result, "unknown");
     assert.equal(result.controls.queue.items[0].queueItemId, "native-queue");
     assert.equal(result.controls.queue.items[0].sourceCommandId, "queue-command");
+    assert.equal(result.controls.queue.items[0].text, "Queued");
+    assert.deepEqual(result.controls.queue.items[0].attachments, [
+      { ref: "/delivery-fixture/report.zip", fileName: "report.zip", mime: "application/octet-stream", bytes: 0 },
+    ]);
     assert.equal(result.controls.usage.contextWindow.usedTokens, 42);
     assert.equal(
       result.controls.rows.window.find(({ kind }) => kind === "assistantText").actions.canFork,

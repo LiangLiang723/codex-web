@@ -6,6 +6,7 @@ import {
 } from "@zcode/shared/zcode-protocol-v4";
 import { z } from "zod";
 import type { Gateway, Message } from "./gateway.js";
+import { isNativeUpload, readNativeFileInput } from "./nativeTurnInput.js";
 import { rec, str, num, array } from "./nativeValues.js";
 type Upload = {
   fileName: string;
@@ -175,10 +176,22 @@ function externalImage(url: string) {
   }
 }
 
-export function nativeUserImages(content: unknown, location?: NativeImageLocation) {
-  const attachments: AttachmentRef[] = [];
+export function projectNativeUserAttachments(content: unknown, location?: NativeImageLocation) {
+  const parts = array(content);
+  const fileIndex = parts.findLastIndex((part) => part.type === "text");
+  const files = readNativeFileInput(parts[fileIndex]);
+  const attachments: AttachmentRef[] = (files ?? []).map((file) => {
+    const pasted = /^pasted-text-[0-9]{8}-[0-9]{6}\.txt$/u.test(file.name) && isNativeUpload(file);
+    return {
+      ref: file.path,
+      fileName: file.name,
+      mime: pasted ? "text/plain" : "application/octet-stream",
+      bytes: 0,
+      ...(pasted ? { sourceKind: "clipboard-text" as const } : {}),
+    };
+  });
   const links: { href: string; fileName: string }[] = [];
-  for (const [index, part] of array(content).entries()) {
+  for (const [index, part] of parts.entries()) {
     if (part.type === "localImage") {
       const path = str(part.path);
       if (!path.startsWith("/")) continue;
@@ -202,7 +215,8 @@ export function nativeUserImages(content: unknown, location?: NativeImageLocatio
       }
     }
   }
-  return { attachments, links };
+  const body = files && Array.isArray(content) ? content.filter((_, index) => index !== fileIndex) : content;
+  return { attachments, links, body };
 }
 
 function findEmbeddedImage(turns: Message[], ref: string) {
@@ -252,7 +266,7 @@ function readEmbeddedImageChunk(
   };
 }
 
-export async function readNativeImageChunk(
+export async function readNativeAttachmentChunk(
   gateway: Gateway,
   hostId: number,
   turns: Message[],
@@ -264,8 +278,10 @@ export async function readNativeImageChunk(
   const attachment = turns
     .flatMap((turn) => array(turn.items))
     .filter((item) => item.type === "userMessage")
-    .flatMap((item) => nativeUserImages(item.content).attachments)
-    .find((image) => image.ref === path);
+    .flatMap((item) => projectNativeUserAttachments(item.content).attachments)
+    .find((file) =>
+      file.ref === path && (file.mime.startsWith("image/") || file.sourceKind === "clipboard-text"),
+    );
   if (!attachment) throw Error("fault.attachment.previewUnavailable");
   const fileStat = await gateway.request(
     "/api/selfhost/workspace",

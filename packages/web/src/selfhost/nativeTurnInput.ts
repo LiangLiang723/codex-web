@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 type SelectedFile = { path: string; name: string; isImage?: boolean };
 type ImageInput = { path?: string; url?: string; detail?: string };
 type TurnMaterial = {
@@ -15,6 +17,57 @@ const appPath = /^app:\/\/[^\p{Cc}]+$/u;
 const absoluteSkillPath = /^(?=\/|[a-z]:[\\/]|\\\\).*[\\/]SKILL\.md$/isu;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+const fileListPlaceholder = "[Codex Web attachments]";
+const uploadPathPattern =
+  /\/attachments\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\/[^/]+$/iu;
+const fileListSchema = z.strictObject({
+  files: z
+    .array(z.strictObject({
+      name: z.string().min(1),
+      path: z.string().refine((path) =>
+        path.startsWith("/") &&
+        path.slice(1).split("/").every((part) =>
+          part && part !== "." && part !== ".." && !part.includes("\0"),
+        ),
+      ),
+    }))
+    .min(1),
+});
+
+export function isNativeUpload({ path, name }: Pick<SelectedFile, "path" | "name">) {
+  return uploadPathPattern.test(path) && path.slice(path.lastIndexOf("/") + 1) === name;
+}
+
+function canonicalFileList(text: string) {
+  if (!text.startsWith('{"files":[')) return;
+  try {
+    const parsed = fileListSchema.safeParse(JSON.parse(text));
+    if (parsed.success && JSON.stringify(parsed.data) === text) return parsed.data.files;
+  } catch {
+    // 用户可发送任意 JSON，残缺内容继续作为正文展示。
+  }
+}
+
+function markText(text: string, placeholder: string): NativeTextElement {
+  return { byteRange: { start: 0, end: encoder.encode(text).byteLength }, placeholder };
+}
+
+export function readNativeFileInput(part: Record<string, unknown> | undefined) {
+  if (part?.type !== "text" || typeof part.text !== "string") return;
+  const files = canonicalFileList(part.text);
+  if (!files) return;
+  const elements = Array.isArray(part.text_elements) ? part.text_elements : [];
+  if (!elements.length) return files.every(isNativeUpload) ? files : undefined;
+  const marker = elements[0] as Partial<NativeTextElement> | null;
+  // 新写入的文件项用原生文本范围标识来源，避免把用户粘贴的同形 JSON 吞掉。
+  if (
+    elements.length === 1 &&
+    marker?.placeholder === fileListPlaceholder &&
+    marker.byteRange?.start === 0 &&
+    marker.byteRange.end === encoder.encode(part.text).byteLength
+  )
+    return files;
+}
 
 function readExtensionLink(match: RegExpMatchArray) {
   const name = match[2]!.replace(/\\([\\()[\]<>])/gu, "$1");
@@ -90,15 +143,18 @@ export function nativeUserInputItems(input: TurnMaterial): Record<string, unknow
   if (input.text.trim()) {
     // 编辑器里的引用链接用于保留身份。Codex 接收字面标记和结构项，原生历史的 UTF-8 范围保留显示位置。
     const { text, textElements, references } = encodeExtensionText(input.text);
+    if (textElements.length === 0 && canonicalFileList(text)?.every(isNativeUpload))
+      textElements.push(markText(text, text));
     items.push({ type: "text", text, text_elements: textElements }, ...references);
   }
   const files = input.files?.filter((file) => !file.isImage);
   if (files?.length) {
-    // 线程附件清单是展示元数据。普通文件必须把已上传的 SSH 路径传入这一轮的输入。
+    // 完整路径供 Codex 读取。网页借助文本范围标记把独立的文件项还原成附件。
+    const text = JSON.stringify({ files: files.map(({ name, path }) => ({ name, path })) });
     items.push({
       type: "text",
-      text: JSON.stringify({ files: files.map(({ name, path }) => ({ name, path })) }),
-      text_elements: [],
+      text,
+      text_elements: [markText(text, fileListPlaceholder)],
     });
   }
   for (const image of input.images ?? []) {

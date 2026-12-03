@@ -16,7 +16,7 @@ import {
   str,
 } from "./threadProjection.js";
 import { z } from "zod";
-import { readNativeImageChunk } from "./attachments.js";
+import { readNativeAttachmentChunk } from "./attachments.js";
 import {
   NativeDeliveryPending,
   createNativeThreadForInput,
@@ -93,7 +93,7 @@ export class SessionBridge {
       const info = sub?.activation ?? (await this.streams.activation(session));
       const history = rec(rec(info.history).thread);
       const turns = array(history.turns ?? rec(info.thread).turns);
-      return readNativeImageChunk(this.gateway, this.hostId, turns, p);
+      return readNativeAttachmentChunk(this.gateway, this.hostId, turns, p);
     }
     if (method === "conversationFileChangesV4" || method === "conversationFileRewindPreviewV4")
       return this.turnFiles.read(p, method === "conversationFileRewindPreviewV4");

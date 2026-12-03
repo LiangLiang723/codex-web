@@ -27,7 +27,7 @@ import { timelinePageToTurns, mergeThreadTurns } from "virtual:gateway-terminal-
 import { turnFileHeader } from "./turnFileChanges.js";
 import { array, nativeItemDurationMs, num, rec, str } from "./nativeValues.js";
 import { projectNativeSubagents } from "./nativeSubagents.js";
-import { nativeUserImages } from "./attachments.js";
+import { projectNativeUserAttachments } from "./attachments.js";
 import { restoreNativeTurnText } from "./nativeTurnInput.js";
 
 export { array, num, rec, str } from "./nativeValues.js";
@@ -72,7 +72,7 @@ function nativeUserText(text: string, images: readonly AttachmentRef[]): string 
   // 只有原生图片逐项对应的注入清单才折起，保留用户正文和其他文件信息。
   const imageEntries = new Set(
     images
-      .filter(({ ref }) => ref.startsWith("/"))
+      .filter(({ mime, ref }) => mime.startsWith("image/") && ref.startsWith("/"))
       .map(({ fileName, ref }) => `## ${fileName}: ${ref}\nImage attachment: true`),
   );
   return fileList
@@ -543,8 +543,11 @@ export function projectThread(
         ),
         stream = phase === "running" && item.status !== "completed";
       if (item.type === "userMessage") {
-        const { attachments, links } = nativeUserImages(item.content, { turnId, itemId });
-        const text = nativeUserText(restoreNativeTurnText(item.content ?? item.text), attachments);
+        const { attachments, links, body } = projectNativeUserAttachments(item.content ?? item.text, {
+          turnId,
+          itemId,
+        });
+        const text = nativeUserText(restoreNativeTurnText(body), attachments);
         collectNativeSources(sources, item, text);
         for (const { href, fileName } of links) addSource(sources, "userLink", href, fileName);
         rows.push({
@@ -678,14 +681,14 @@ export function projectThread(
           const queueItemId = str(item.id);
           const sourceCommandId = str(item.clientUserMessageId);
           if (!queueItemId || !sourceCommandId) return [];
-          const { attachments } = nativeUserImages(item.input);
+          const { attachments, body } = projectNativeUserAttachments(item.input);
           return [
             {
               sourceCommandId,
               queueItemId,
               clientId: providerId,
               kind: "sendText" as const,
-              text: nativeUserText(restoreNativeTurnText(item.input), attachments),
+              text: nativeUserText(restoreNativeTurnText(body), attachments),
               attachments,
               admittedAt: time(item.createdAt, 0),
               delivery: { requested: "queue" as const, admitted: "queue" as const },

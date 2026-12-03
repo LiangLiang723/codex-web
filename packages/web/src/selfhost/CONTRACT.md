@@ -16,7 +16,7 @@ Web 入口是 index.ts。协议类型位于 contract.ts，运行模块位于本�
 
 个性化复用 SettingService 的编辑器。Codex 用户目录由已认证 SSH worker 解析，保存携带先前所读内容和实际路径，远端锁内比对并原子写回，浏览器不能指定写入其他文件。
 
-输入图片以已认证的 SSH 主机为上传目标。浏览器的 AttachmentBridge 按 uploadId 持有分片事务，新任务用现有草稿标记接入同一上传队列。Codex 持有已发送消息和历史图片。SessionBridge 查验当前 Thread 后通过该主机的文件服务读取本地图片，或在浏览器内按偏移解码内嵌图片。HTTP(S) 图片复用会话来源的外部打开入口。参见 [输入图片和历史预览](../../../../specs/selfhost-codex/README.md#输入图片和历史预览)。
+附件以已认证的 SSH 主机为上传目标。AttachmentBridge 按上传 ID 持有分片事务，新任务用现有草稿标记接入同一上传队列。Codex 持有原生输入，网页将发送、恢复和排队的原生文件项投影为附件。SessionBridge 根据当前 Thread 的附件引用读取文件，或在浏览器内按偏移解码内嵌图片。HTTP(S) 图片复用会话来源的外部打开入口。参见 [输入附件和历史图片预览](../../../../specs/selfhost-codex/README.md#输入附件和历史图片预览)。
 
 连接异常以 [连接异常提示](../../../../specs/selfhost-codex/README.md#连接异常提示) 为准。模型恢复和最终失败随当前 Thread 投影，WebSocket 连接和 SSH 主机生命周期随工作区展示。
 

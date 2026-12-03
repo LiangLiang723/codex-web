@@ -295,7 +295,10 @@ trust_level = "trusted"
     threadId: steeredThread.id,
     input: nativeUserInputItems({ text: originalPrompt }),
   });
-  const input = nativeUserInputItems({ text: steerPrompt });
+  const name = "pasted-text-20261203-142000.txt";
+  const path = join(codexHome, "attachments", "00000000-0000-4000-8000-000000000001", name);
+  await writeFixture(path, "Original pasted attachment content");
+  const input = nativeUserInputItems({ text: steerPrompt, files: [{ name, path }] });
   const signal = AbortSignal.timeout(15000);
   const request = await Promise.race([
     initialModelRequest.promise,
@@ -332,6 +335,7 @@ trust_level = "trusted"
     [steeredTurn.id],
   );
   assert.ok(requests.some(({ input }) => JSON.stringify(input).includes(steerPrompt)));
+  assert.ok(requests.some(({ input }) => JSON.stringify(input).includes(path)), "Codex must receive the file path");
 
   await stopAppServer();
   const reopened = await startAppServer();
@@ -345,7 +349,7 @@ trust_level = "trusted"
     ?.items.find((item) => item.type === "userMessage" && item.clientId === steerClientId);
   assert.deepEqual(restoredSteer?.content, input);
   console.log(
-    `PASS native steer ${active.version}: stale target, same active turn, model input and cold history`,
+    `PASS native steer ${active.version}: same active turn, file reference in model input and cold history`,
   );
   for (const { threadId, turnId, text, input } of sent) {
     const { thread } = await reopened.rpc("thread/read", { threadId, includeTurns: true });

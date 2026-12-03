@@ -6,20 +6,26 @@ import { join, resolve } from "node:path";
 import { crc32 } from "node:zlib";
 import { chromium } from "playwright-core";
 import { build, preview } from "vite";
+import { nativeUserInputItems } from "../../packages/web/src/selfhost/nativeTurnInput.ts";
 
 const web = resolve(import.meta.dirname, "../../packages/web");
 const cwd = "/image-fixture";
 const hostId = 1;
 const nativeThreadId = "native-image-fixture";
 const newThreadId = "draft-image-fixture";
+const legacyThreadId = "legacy-text-fixture";
 const nativeName = "desktop-image.png";
 const embeddedName = "image.png";
 const externalName = "external-image.png";
 const externalUrl = `https://history-image.invalid/${externalName}?fixture=1`;
 const draftName = "web-image.png";
 const nativePath = `/tmp/${nativeName}`;
-const uploadedPath = `/fixture-attachments/${draftName}`;
-const uploadedTextPath = "/fixture-attachments/pasted.txt";
+const uploadDirectory = "/fixture/.codex/attachments/00000000-0000-4000-8000-000000000001";
+const uploadedPath = `${uploadDirectory}/${draftName}`;
+const legacyName = "pasted-text-20261201-123000.txt";
+const legacyPath = `${uploadDirectory}/${legacyName}`;
+const legacyText = "上传后的历史附件内容";
+const legacyManifest = JSON.stringify({ files: [{ name: legacyName, path: legacyPath }] });
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR4nGNgaPjwH4xhDABQ1Am9Enjc5wAAAABJRU5ErkJggg==",
   "base64",
@@ -79,13 +85,15 @@ const thread = (id) => ({
   status: { type: "idle" },
 });
 
-async function fixture(page, origin, uploadPath = uploadedPath) {
+async function fixture(page, origin) {
   const commands = [];
   const uploads = [];
   const fileReads = [];
+  const storedFiles = new Map([[nativePath, png], [legacyPath, Buffer.from(legacyText)]]);
   const commit = Promise.withResolvers();
   let sent;
   let activatedNewThread = false;
+  let deliveredUserEvent = false;
   await page.addInitScript(() => {
     localStorage.setItem("selfhost.auth", "image-fixture");
     localStorage.setItem("zcode-locale-preference", "zh-CN");
@@ -94,41 +102,52 @@ async function fixture(page, origin, uploadPath = uploadedPath) {
     const request = route.request();
     const url = new URL(request.url());
     if (url.pathname === "/api/uploads") {
+      const form = await new Response(request.postDataBuffer(), {
+        headers: { "content-type": request.headers()["content-type"] },
+      }).formData();
+      const file = form.get("files");
+      assert(file instanceof File);
+      const path = `${uploadDirectory}/${file.name}`;
+      const bytes = Buffer.from(await file.arrayBuffer());
       uploads.push({
         host: url.searchParams.get("hostId"),
-        body: request.postDataBuffer(),
         auth: request.headers().authorization,
-        contentType: request.headers()["content-type"],
+        path,
+        name: file.name,
+        mime: file.type,
+        bytes,
       });
       await commit.promise;
-      return route.fulfill({ json: { files: [{ path: uploadPath }] } });
+      storedFiles.set(path, bytes);
+      return route.fulfill({ json: { files: [{ path }] } });
     }
     const body = request.postDataJSON();
     if (url.pathname === "/api/selfhost/workspace" && body?.channel === "file") {
       const path = body.args[0].path;
       fileReads.push({ hostId: body.hostId, path });
-      if (body.hostId !== hostId || ![nativePath, uploadedPath].includes(path))
-        return route.fulfill({ status: 404, json: { message: "Fixture image not found" } });
+      const bytes = storedFiles.get(path);
+      if (body.hostId !== hostId || !bytes)
+        return route.fulfill({ status: 404, json: { message: "Fixture attachment not found" } });
       if (body.method === "stat")
-        return route.fulfill({ json: { value: { path, type: "file", size: png.byteLength } } });
+        return route.fulfill({ json: { value: { path, type: "file", size: bytes.byteLength } } });
       if (body.method === "readFileRange") {
         const { offset, length } = body.args[0];
-        const binary = png.subarray(offset, offset + length).toString("base64");
+        const binary = bytes.subarray(offset, offset + length).toString("base64");
         return route.fulfill({ json: { value: { binary } } });
       }
     }
     const responses = {
       "/api/hosts": [host],
       "/api/selfhost/projects": url.searchParams.get("organization")
-        ? { items: [project], memberships: { [nativeThreadId]: cwd, [newThreadId]: cwd } }
+        ? { items: [project], memberships: { [nativeThreadId]: cwd, [legacyThreadId]: cwd, [newThreadId]: cwd } }
         : [project],
       "/api/threads": {
         data:
           url.searchParams.get("archived") === "true"
             ? []
             : activatedNewThread
-              ? [thread(newThreadId), thread(nativeThreadId)]
-              : [thread(nativeThreadId)],
+              ? [thread(newThreadId), thread(nativeThreadId), thread(legacyThreadId)]
+              : [thread(nativeThreadId), thread(legacyThreadId)],
         nextCursor: null,
       },
       "/api/models": { data: [model], nextCursor: null },
@@ -191,7 +210,11 @@ async function fixture(page, origin, uploadPath = uploadedPath) {
                   { type: "image", url: "data:image/svg+xml;base64,PHN2Zy8+" },
                   { type: "image", url: "javascript:void(0)" },
                 ]
-              : (sent?.images ?? []).map(({ path }) => ({ type: "localImage", path }));
+              : sent ? nativeUserInputItems(sent) : [];
+          const user = { id: "user", type: "userMessage", turnId: "first-turn", content };
+          const liveAttachment = Boolean(
+            call.threadId === newThreadId && !deliveredUserEvent && sent?.files.some((file) => !file.isImage),
+          );
           reply({
             type: "thread.snapshot",
             thread: activeThread,
@@ -202,14 +225,33 @@ async function fixture(page, origin, uploadPath = uploadedPath) {
                   {
                     id: "first-turn",
                     status: "completed",
-                    items: [{ id: "user", type: "userMessage", content }],
+                    items: call.threadId === legacyThreadId
+                      ? [
+                          { ...user, content: [{ type: "text", text: legacyManifest, text_elements: [] }] },
+                          { ...user, id: "literal-json", content: nativeUserInputItems({ text: legacyManifest }) },
+                        ]
+                      : liveAttachment ? [] : [user],
                   },
                 ],
               },
             },
-            lastEventId: 0,
+            lastEventId: call.threadId === newThreadId && deliveredUserEvent ? 1 : 0,
             eventEpoch: "image-fixture",
           });
+          if (liveAttachment) {
+            deliveredUserEvent = true;
+            socket.send(JSON.stringify({
+              type: "thread.event",
+              eventEpoch: "image-fixture",
+              event: {
+                hostId,
+                threadId: newThreadId,
+                id: 1,
+                createdAt: new Date().toISOString(),
+                event: { type: "timeline.item.upsert", item: user },
+              },
+            }));
+          }
           break;
         }
         case "project.defaults.read":
@@ -276,7 +318,7 @@ async function verifyDraftUpload(page, origin) {
   assert.equal(uploads.length, 1);
   assert.equal(uploads[0].host, String(hostId));
   assert.equal(uploads[0].auth, "Bearer image-fixture");
-  assert(uploads[0].body.includes(png) && uploads[0].body.includes(draftName));
+  assert(uploads[0].bytes.equals(png) && uploads[0].name === draftName);
   assert.equal(commands.filter(({ type }) => type === "thread.start").length, 1);
   const turns = commands.filter(({ type }) => type === "turn.start");
   assert.equal(turns.length, 1);
@@ -298,7 +340,7 @@ async function pastePlainText(editor, text) {
 }
 
 async function verifyPastedText(page, origin) {
-  const { commands, uploads, commit } = await fixture(page, origin, uploadedTextPath);
+  const { commands, uploads, commit, fileReads } = await fixture(page, origin);
   await page.goto(workspaceUrl(origin));
   const mobile = page.viewportSize().width < 600;
   if (mobile) await page.getByTestId("task-new-button").click();
@@ -341,28 +383,56 @@ async function verifyPastedText(page, origin) {
   const [upload] = uploads;
   assert.equal(upload.host, String(hostId));
   assert.equal(upload.auth, "Bearer image-fixture");
-  const multipart = await new Response(upload.body, {
-    headers: { "content-type": upload.contentType },
-  }).formData();
-  const textFile = multipart.get("files");
-  assert(textFile instanceof File);
-  assert.match(textFile.name, /^pasted-text-.*\.txt$/u);
-  assert.equal(textFile.type, "text/plain");
-  assert.equal(textFile.size, Buffer.byteLength(pasted));
-  assert(Buffer.from(await textFile.arrayBuffer()).equals(Buffer.from(pasted)));
+  assert.match(upload.name, /^pasted-text-[0-9]{8}-[0-9]{6}\.txt$/u);
+  assert.equal(upload.mime, "text/plain");
+  assert.equal(upload.bytes.byteLength, Buffer.byteLength(pasted));
+  assert(upload.bytes.equals(Buffer.from(pasted)));
   const turns = commands.filter(({ type }) => type === "turn.start");
   assert.equal(turns.length, 1);
   assert.equal(turns[0].hostId, hostId);
   assert(turns[0].text === prompt, "Turn should send the existing editor text");
   assert.deepEqual(turns[0].files, [
     {
-      path: uploadedTextPath,
-      name: textFile.name,
+      path: upload.path,
+      name: upload.name,
       mimeType: "text/plain",
-      size: textFile.size,
+      size: upload.bytes.byteLength,
       isImage: false,
     },
   ]);
+  const attachment = await sentTextAttachment(page, upload.name);
+  assert.equal(await page.getByText(/"files":\[/u).count(), 0);
+  assert(!fileReads.some(({ path }) => path === upload.path));
+  await openSentText(page, attachment, new TextDecoder().decode(upload.bytes));
+  assert(fileReads.some(({ hostId: id, path }) => id === hostId && path === upload.path));
+  await page.reload();
+  await sentTextAttachment(page, upload.name);
+  assert.equal(await page.getByText(/"files":\[/u).count(), 0);
+}
+
+async function sentTextAttachment(page, name) {
+  const attachment = page.locator('[data-v4-user-input-attachment-pill="true"]').filter({ hasText: name });
+  await attachment.waitFor();
+  assert.equal(await attachment.count(), 1);
+  return attachment;
+}
+
+async function openSentText(page, attachment, expected) {
+  await attachment.and(page.getByRole("button", { name: "打开文本附件" })).click();
+  const preview = page.getByRole("dialog").locator("pre");
+  await preview.waitFor();
+  assert((await preview.textContent()) === expected, "Preview must match the stored text");
+}
+
+async function verifyLegacyText(page, origin) {
+  await fixture(page, origin);
+  await page.goto(workspaceUrl(origin, legacyThreadId));
+  const attachment = await sentTextAttachment(page, legacyName);
+  // 两条旧形状的文本中，一条属于旧附件，另一条是用户主动发送的 JSON。
+  const literal = page.getByText(legacyManifest, { exact: true });
+  await literal.waitFor();
+  assert.equal(await literal.count(), 1);
+  await openSentText(page, attachment, legacyText);
 }
 
 async function verifyNativeHistory(page, origin) {
@@ -457,7 +527,7 @@ try {
   const failures = [];
   try {
     for (const width of [1480, 390]) {
-      for (const verify of [verifyDraftUpload, verifyPastedText, verifyNativeHistory]) {
+      for (const verify of [verifyDraftUpload, verifyPastedText, verifyLegacyText, verifyNativeHistory]) {
         const page = await browser.newPage({
           viewport: { width, height: 900 },
           isMobile: width < 600,
