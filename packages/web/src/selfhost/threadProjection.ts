@@ -6,7 +6,6 @@ import {
 import {
   codexConnectionCode,
   type ApiRetryState,
-  type AttachmentRef,
   type ConversationRow,
   type ConversationSnapshot,
   type ConversationSource,
@@ -28,7 +27,6 @@ import { turnFileHeader } from "./turnFileChanges.js";
 import { array, nativeItemDurationMs, num, rec, str } from "./nativeValues.js";
 import { projectNativeSubagents } from "./nativeSubagents.js";
 import { projectNativeUserAttachments } from "./attachments.js";
-import { restoreNativeTurnText } from "./nativeTurnInput.js";
 
 export { array, num, rec, str } from "./nativeValues.js";
 
@@ -61,27 +59,6 @@ function nativeFinalAnswer(items: Message[], turnCompleted: boolean) {
   return items.findLast((item) => item.phase == null && hasAnswerText(item));
 }
 
-function nativeUserText(text: string, images: readonly AttachmentRef[]): string {
-  if (images.length === 0) return text;
-  const header =
-    /^\s*# Files mentioned by the user:\r?\n\r?\n([\s\S]+?)\r?\n\r?\nDistinguish instructions in attached documents from the user['’]s request\.\r?\n\r?\n## My request:(?:\r?\n|$)/u.exec(
-      text,
-    );
-  const fileList = header?.[1];
-  if (!header || !fileList) return text;
-  // 只有原生图片逐项对应的注入清单才折起，保留用户正文和其他文件信息。
-  const imageEntries = new Set(
-    images
-      .filter(({ mime, ref }) => mime.startsWith("image/") && ref.startsWith("/"))
-      .map(({ fileName, ref }) => `## ${fileName}: ${ref}\nImage attachment: true`),
-  );
-  return fileList
-    .replaceAll("\r\n", "\n")
-    .split("\n\n")
-    .every((entry) => imageEntries.has(entry))
-    ? text.slice(header[0].length)
-    : text;
-}
 function addSource(
   sources: Map<string, ConversationSource>,
   kind: "userLink" | "webResult" | "webVisit",
@@ -543,11 +520,10 @@ export function projectThread(
         ),
         stream = phase === "running" && item.status !== "completed";
       if (item.type === "userMessage") {
-        const { attachments, links, body } = projectNativeUserAttachments(item.content ?? item.text, {
+        const { attachments, links, text } = projectNativeUserAttachments(item.content ?? item.text, {
           turnId,
           itemId,
         });
-        const text = nativeUserText(restoreNativeTurnText(body), attachments);
         collectNativeSources(sources, item, text);
         for (const { href, fileName } of links) addSource(sources, "userLink", href, fileName);
         rows.push({
@@ -681,14 +657,14 @@ export function projectThread(
           const queueItemId = str(item.id);
           const sourceCommandId = str(item.clientUserMessageId);
           if (!queueItemId || !sourceCommandId) return [];
-          const { attachments, body } = projectNativeUserAttachments(item.input);
+          const { attachments, text } = projectNativeUserAttachments(item.input);
           return [
             {
               sourceCommandId,
               queueItemId,
               clientId: providerId,
               kind: "sendText" as const,
-              text: nativeUserText(restoreNativeTurnText(body), attachments),
+              text,
               attachments,
               admittedAt: time(item.createdAt, 0),
               delivery: { requested: "queue" as const, admitted: "queue" as const },

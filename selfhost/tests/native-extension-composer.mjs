@@ -298,7 +298,16 @@ trust_level = "trusted"
   const name = "pasted-text-20261203-142000.txt";
   const path = join(codexHome, "attachments", "00000000-0000-4000-8000-000000000001", name);
   await writeFixture(path, "Original pasted attachment content");
-  const input = nativeUserInputItems({ text: steerPrompt, files: [{ name, path }] });
+  const imageName = "pasted-screenshot.png";
+  const imagePath = join(cwd, imageName);
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR4nGNgaPjwH4xhDABQ1Am9Enjc5wAAAABJRU5ErkJggg==";
+  await writeFixture(imagePath, Buffer.from(png, "base64"));
+  const input = nativeUserInputItems({
+    text: steerPrompt,
+    files: [{ name, path }, { name: imageName, path: imagePath, isImage: true }],
+    images: [{ url: `data:image/png;base64,${png}` }],
+  });
+  assert.match(input[0].text, /^\n# Files mentioned by the user:/u);
   const signal = AbortSignal.timeout(15000);
   const request = await Promise.race([
     initialModelRequest.promise,
@@ -336,6 +345,7 @@ trust_level = "trusted"
   );
   assert.ok(requests.some(({ input }) => JSON.stringify(input).includes(steerPrompt)));
   assert.ok(requests.some(({ input }) => JSON.stringify(input).includes(path)), "Codex must receive the file path");
+  assert.ok(requests.some(({ input }) => JSON.stringify(input).includes("data:image/png;base64,")));
 
   await stopAppServer();
   const reopened = await startAppServer();
@@ -347,7 +357,7 @@ trust_level = "trusted"
   const restoredSteer = steeredHistory
     .find(({ id }) => id === steeredTurn.id)
     ?.items.find((item) => item.type === "userMessage" && item.clientId === steerClientId);
-  assert.deepEqual(restoredSteer?.content, input);
+  assert.deepEqual(restoredSteer?.content, [input[0], { ...input[1], detail: null }]);
   console.log(
     `PASS native steer ${active.version}: same active turn, file reference in model input and cold history`,
   );

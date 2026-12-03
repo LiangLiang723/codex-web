@@ -190,7 +190,11 @@ try {
                 clientUserMessageId: "queue-command",
                 input: nativeUserInputItems({
                   text: "Queued",
-                  files: [{ name: "report.zip", path: "/delivery-fixture/report.zip" }],
+                  files: [
+                    { name: "report.zip", path: "/delivery-fixture/report.zip" },
+                    { name: "queued.png", path: "/delivery-fixture/queued.png", isImage: true },
+                  ],
+                  images: [{ url: "data:image/png;base64,eA==" }],
                 }),
               },
             ],
@@ -298,6 +302,7 @@ try {
     assert.equal(result.controls.queue.items[0].text, "Queued");
     assert.deepEqual(result.controls.queue.items[0].attachments, [
       { ref: "/delivery-fixture/report.zip", fileName: "report.zip", mime: "application/octet-stream", bytes: 0 },
+      { ref: "/delivery-fixture/queued.png", fileName: "queued.png", mime: "image/png", bytes: 1 },
     ]);
     assert.equal(result.controls.usage.contextWindow.usedTokens, 42);
     assert.equal(

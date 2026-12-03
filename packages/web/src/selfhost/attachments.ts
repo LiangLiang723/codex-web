@@ -6,7 +6,13 @@ import {
 } from "@zcode/shared/zcode-protocol-v4";
 import { z } from "zod";
 import type { Gateway, Message } from "./gateway.js";
-import { isNativeUpload, readNativeFileInput } from "./nativeTurnInput.js";
+import {
+  isNativeUpload,
+  nativeImageMimeType,
+  readNativeAttachmentInput,
+  readNativeFileInput,
+  restoreNativeTurnText,
+} from "./nativeTurnInput.js";
 import { rec, str, num, array } from "./nativeValues.js";
 type Upload = {
   fileName: string;
@@ -133,15 +139,6 @@ const chunkRequest = z.object({
   limit: z.number().int().positive().max(PROTOCOL_V4_LIMITS.attachmentChunkMaxBytes),
 });
 
-const nativeImageMimeTypes = new Map([
-  [".avif", "image/avif"],
-  [".gif", "image/gif"],
-  [".jpeg", "image/jpeg"],
-  [".jpg", "image/jpeg"],
-  [".png", "image/png"],
-  [".webp", "image/webp"],
-]);
-
 const imageRefPrefix = "codex-image:";
 const nativeImageLocation = z.tuple([z.string(), z.string(), z.number().int().nonnegative()]);
 type NativeImageLocation = { turnId: string; itemId: string };
@@ -176,47 +173,99 @@ function externalImage(url: string) {
   }
 }
 
+type AttachmentEntry = { path: string; name: string; isImage?: boolean };
+type AttachmentLink = { href: string; fileName: string };
+
+function fileAttachment(file: AttachmentEntry): AttachmentRef {
+  const pasted = /^pasted-text-[0-9]{8}-[0-9]{6}\.txt$/u.test(file.name) && isNativeUpload(file);
+  return {
+    ref: file.path,
+    fileName: file.name,
+    mime: pasted ? "text/plain" : "application/octet-stream",
+    bytes: 0,
+    ...(pasted ? { sourceKind: "clipboard-text" } : {}),
+  };
+}
+
+function attachmentImagePositions(files: readonly AttachmentEntry[], parts: Message[]) {
+  const local = new Map<string, number>();
+  const inline: number[] = [];
+  for (const [index, part] of parts.entries()) {
+    if (part.type === "localImage") local.set(str(part.path), index);
+    else if (part.type === "image" && embeddedImage(str(part.url))) inline.push(index);
+  }
+  const positions = new Map<AttachmentEntry, number>();
+  const unmatched: AttachmentEntry[] = [];
+  for (const file of files) {
+    if (!file.isImage) continue;
+    const index = local.get(file.path);
+    if (index === undefined) unmatched.push(file);
+    else positions.set(file, index);
+  }
+  // 原装客户端的内嵌图没有路径。仅在清单与剩余原生图片一一对应时按顺序绑定。
+  if (unmatched.length && unmatched.length !== inline.length) return;
+  unmatched.forEach((file, index) => positions.set(file, inline[index]!));
+  return positions;
+}
+
+function imageAttachment(
+  part: Message,
+  index: number,
+  location: NativeImageLocation | undefined,
+  file: AttachmentEntry | undefined,
+  links: AttachmentLink[],
+): AttachmentRef | undefined {
+  if (part.type === "localImage") {
+    const path = str(part.path);
+    if (!path.startsWith("/")) return;
+    const fileName = file?.name ?? path.slice(path.lastIndexOf("/") + 1);
+    const mime = nativeImageMimeType(fileName);
+    if (mime) return { ref: path, fileName, mime, bytes: 0 };
+  } else if (part.type === "image") {
+    const url = str(part.url);
+    // 使用消息位置读取内嵌字节。排队时没有消息位置，匹配的清单条目可直接保留路径。
+    const ref = location
+      ? imageRefPrefix + JSON.stringify([location.turnId, location.itemId, index])
+      : file?.path;
+    if (!ref) return;
+    const inline = embeddedImage(url);
+    if (inline) return { ref, fileName: file?.name ?? inline.fileName, mime: inline.mime, bytes: inline.bytes };
+    const link = externalImage(url);
+    if (!link) return;
+    const fileName = file?.name ?? link.fileName;
+    // 外链沿用文件标记和来源链接，避免图片组件在挂载时访问外站。
+    links.push({ ...link, fileName });
+    return { ref, fileName, mime: "text/uri-list", bytes: 0 };
+  }
+}
+
 export function projectNativeUserAttachments(content: unknown, location?: NativeImageLocation) {
   const parts = array(content);
-  const fileIndex = parts.findLastIndex((part) => part.type === "text");
-  const files = readNativeFileInput(parts[fileIndex]);
-  const attachments: AttachmentRef[] = (files ?? []).map((file) => {
-    const pasted = /^pasted-text-[0-9]{8}-[0-9]{6}\.txt$/u.test(file.name) && isNativeUpload(file);
-    return {
-      ref: file.path,
-      fileName: file.name,
-      mime: pasted ? "text/plain" : "application/octet-stream",
-      bytes: 0,
-      ...(pasted ? { sourceKind: "clipboard-text" as const } : {}),
-    };
-  });
-  const links: { href: string; fileName: string }[] = [];
-  for (const [index, part] of parts.entries()) {
-    if (part.type === "localImage") {
-      const path = str(part.path);
-      if (!path.startsWith("/")) continue;
-      const fileName = path.slice(path.lastIndexOf("/") + 1);
-      const extension = /\.[^.]+$/u.exec(fileName)?.[0].toLowerCase();
-      const mime = extension && nativeImageMimeTypes.get(extension);
-      if (mime) attachments.push({ ref: path, fileName, mime, bytes: 0 });
-    } else if (part.type === "image" && location) {
-      const url = str(part.url);
-      // Codex 也会把图片保存在 image.url 中。投影只保留消息位置，避免把长图复制进会话帧。
-      const ref = imageRefPrefix + JSON.stringify([location.turnId, location.itemId, index]);
-      const inline = embeddedImage(url);
-      if (inline) {
-        attachments.push({ ref, fileName: inline.fileName, mime: inline.mime, bytes: inline.bytes });
-      } else {
-        const link = externalImage(url);
-        if (!link) continue;
-        // 外链沿用现有文件标记和来源链接，避免图片组件在挂载时访问外站。
-        attachments.push({ ref, fileName: link.fileName, mime: "text/uri-list", bytes: 0 });
-        links.push(link);
-      }
+  const envelope = readNativeAttachmentInput(parts[0]);
+  const positions = envelope && attachmentImagePositions(envelope.files, parts);
+  const legacyIndex = parts.findLastIndex((part) => part.type === "text");
+  const legacyFiles = positions ? undefined : readNativeFileInput(parts[legacyIndex]);
+  const files = positions ? envelope!.files : legacyFiles ?? [];
+  const links: AttachmentLink[] = [];
+  const usedImages = new Set(positions?.values());
+  const attachments = files.map((file) => {
+    const index = positions?.get(file);
+    if (index !== undefined) {
+      const image = imageAttachment(parts[index]!, index, location, file, links);
+      if (image) return image;
     }
+    return fileAttachment(file);
+  });
+  for (const [index, part] of parts.entries()) {
+    if (usedImages.has(index)) continue;
+    const attachment = imageAttachment(part, index, location, undefined, links);
+    if (attachment) attachments.push(attachment);
   }
-  const body = files && Array.isArray(content) ? content.filter((_, index) => index !== fileIndex) : content;
-  return { attachments, links, body };
+  const body = legacyFiles && Array.isArray(content)
+    ? content.filter((_, index) => index !== legacyIndex)
+    : content;
+  const text = restoreNativeTurnText(body).slice(positions ? envelope!.bodyOffset : 0);
+  return { attachments, links, text };
 }
 
 function findEmbeddedImage(turns: Message[], ref: string) {

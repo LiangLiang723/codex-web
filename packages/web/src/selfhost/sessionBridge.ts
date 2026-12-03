@@ -186,7 +186,7 @@ export class SessionBridge {
       model = str(selection.modelId) || str(p.model) || undefined;
     const effort = str(rec(selection.options).reasoningLevel) || str(p.thought) || undefined;
     if (type === "createSession") {
-      const material = buildNativeTurnInput(first);
+      const material = buildNativeTurnInput(first, this.cwd);
       const firstInputExpected = Boolean(material.text.trim() || material.files.length);
       const nativeProjectId = projectId ? await this.nativeProjectId(projectId) : undefined;
       const { threadId: id, previous } = await createNativeThreadForInput(

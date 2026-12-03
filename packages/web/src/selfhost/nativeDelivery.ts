@@ -175,7 +175,7 @@ export async function submitNativeInput(
       : running
         ? "guide"
         : "startNow";
-  const material = buildNativeTurnInput(p);
+  const material = buildNativeTurnInput(p, cwd);
   const args = { hostId, threadId, deliveryId: commandId, ...material };
   const model = str(rec(p.modelSelection).modelId) || undefined;
   const effort = str(rec(rec(p.modelSelection).options).reasoningLevel) || undefined;

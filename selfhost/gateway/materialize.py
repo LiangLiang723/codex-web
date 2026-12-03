@@ -52,7 +52,7 @@ def main():
     if "A verified SSH host fingerprint" not in (dest / "server/utils/gateway/infra/ssh/ssh-host-trust.ts").read_text():
         raise RuntimeError("Strict host identity overlay was not applied")
     shutil.copytree(HERE / "overlay", dest / "server", dirs_exist_ok=True)
-    # Web 排队与 Gateway 直接发送共用同一个原生 UserInput 构造器。
+    # 实际发送与 Web 历史投影共用原生附件清单格式。
     shutil.copy2(ROOT / "packages/web/src/selfhost/nativeTurnInput.ts", dest / "server/utils/selfhost-native-turn-input.ts")
     for name in ("package.json","package-lock.json","nitro.config.ts"):
         if (HERE/name).exists():

@@ -15,16 +15,15 @@ const mocks = {
   "remote-hosts": "export const remoteHosts = { key: () => globalThis.interactionFixtureEpoch };",
   "thread-snapshots": "export const threadSnapshotStore = {};",
   "thread-timeline-pages": "export const threadTimelinePageStore = {};",
-  "host-services": "export const sshConnections = {};",
+  "host-services": "export const sshConnections = {}; export const remoteFiles = globalThis.nativeAttachmentFixture;",
+  hosts: "export const hostStore = { getWithSecret: (id) => id === 1 ? { id } : undefined };",
   "host-events": "export const hostLifecycleBus = {};",
   "ssh-identity": "export const sshEndpointIdentity = () => 'fixture';",
   "remote-command": "export const remoteLoginShellCommand = () => '';",
   rpc: "export const CodexRpcClient = class {};",
   "runtime-log": "export const runtimeLog = () => {};",
-  "accepted-user-message": "export const recordAcceptedUserMessage = () => {};",
-  "thread-attachments": "export const sendWithUploadedFiles = () => {};",
-  "thread-payload":
-    "export const buildTurnStartParams = () => ({}); export const buildUserInput = () => [];",
+  "accepted-user-message": "export const recordAcceptedUserMessage = (input) => globalThis.nativeAcceptedFixture.push(input.content);",
+  "thread-attachments": "export const sendWithUploadedFiles = (client, hostId, threadId, files, send) => send();",
 };
 
 try {
@@ -41,6 +40,7 @@ try {
         export { applyEventToOpenSnapshot } from './server/utils/gateway/runtime/open-snapshot-events';
         export { gatewayEventStore } from './server/utils/gateway/state/gateway-events';
         export { ThreadTurnCommandService } from './server/utils/gateway/runtime/turn-commands';
+        export { prepareNativeTurnInput } from './server/utils/gateway/runtime/native-turn-attachments';
         export { SharedCodexClient } from './server/utils/gateway/infra/rpc/shared-codex-client';
         export { realtimeClientMessageSchema } from './shared/runtime/realtime/client-message-schema';
       `,
@@ -66,12 +66,23 @@ try {
       },
     ],
   });
+  const reads = [];
+  globalThis.nativeAcceptedFixture = [];
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR4nGNgaPjwH4xhDABQ1Am9Enjc5wAAAABJRU5ErkJggg==", "base64");
+  globalThis.nativeAttachmentFixture = {
+    async openRemoteFile(host, path, { maxSize }) {
+      reads.push({ host, path, maxSize });
+      if (path.endsWith("/missing.png")) throw Error("Attachment missing");
+      return { size: png.length, stream: (await import("node:stream")).Readable.from([png.subarray(0, 12), png.subarray(12)]) };
+    },
+  };
   const {
     mapCodexNotification,
     pendingServerRequests,
     applyEventToOpenSnapshot,
     gatewayEventStore,
     ThreadTurnCommandService,
+    prepareNativeTurnInput,
     SharedCodexClient,
     realtimeClientMessageSchema,
   } = await import(
@@ -80,6 +91,42 @@ try {
   const host = { id: 1 };
   const threadId = "fixture-thread";
   const turnId = "fixture-turn";
+  const files = [
+    { name: "资料.md", path: "/fixture/资料.md", mimeType: "text/markdown", isImage: false, size: 122 },
+    { name: "shot.png", path: "/fixture/shot.png", mimeType: "image/png", isImage: true, size: png.length },
+    { name: "missing.png", path: "/fixture/missing.png", mimeType: "image/png", isImage: true, size: 1 },
+    { name: "large.png", path: "/fixture/large.png", mimeType: "image/png", isImage: true, size: 20 * 1024 * 1024 },
+  ];
+  const material = { text: "对照引用", files, images: files.slice(1).map(({ path }) => ({ path })) };
+  const native = await prepareNativeTurnInput(host.id, material);
+  assert.deepEqual(native.slice(1), [
+    { type: "image", url: `data:image/png;base64,${png.toString("base64")}` },
+    { type: "localImage", path: files[2].path },
+    { type: "localImage", path: files[3].path },
+  ]);
+  assert(native[0].text.includes("## 资料.md: /fixture/资料.md\n\n"));
+  assert.match(native[0].text, /## My request:\n对照引用$/u);
+  assert.deepEqual(reads.map(({ path }) => path), files.slice(1, 3).map(({ path }) => path));
+  assert(reads.every(({ host }) => host.id === 1));
+  const commands = [];
+  const controller = {
+    enqueue: (run) => run(),
+    getOpenSnapshot: () => undefined,
+    markActiveMainThread() {},
+    client: {
+      async request(method, params) {
+        commands.push({ method, params });
+        return method === "turn/start" ? { turn: { id: turnId } } : { turnId };
+      },
+    },
+  };
+  const attachmentService = new ThreadTurnCommandService({ withScopedSubscription: (_host, _thread, run) => run(controller) }, {});
+  await attachmentService.startTurn(host, threadId, material);
+  await attachmentService.steerTurn(host, threadId, { ...material, expectedTurnId: turnId });
+  assert.deepEqual(commands.map(({ method }) => method), ["turn/start", "turn/steer"]);
+  for (const { params } of commands) assert.deepEqual(params.input, native);
+  assert.deepEqual(globalThis.nativeAcceptedFixture, [native, native]);
+  console.log("PASS Gateway start and steer use the same native attachment input as replay");
   globalThis.interactionFixtureEpoch = "fixture-remote-one";
   const commandMethod = "item/commandExecution/requestApproval";
   const createdAt = new Date().toISOString();

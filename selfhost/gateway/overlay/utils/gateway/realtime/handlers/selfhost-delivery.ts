@@ -2,8 +2,8 @@ import type { RealtimeClientMessage } from "~~/shared/types";
 import { parseEmptyAppServerResponse } from "~~/shared/runtime/app-server";
 import { CodexRpcError } from "../../http/errors";
 import { requireRecord } from "../../http/validation/common";
-import { buildUserInput } from "../../protocol/thread-payload";
 import { threadBroker } from "../../runtime/broker";
+import { prepareNativeTurnInput } from "../../runtime/native-turn-attachments";
 import { sendWithUploadedFiles } from "../../runtime/thread-attachments";
 import { hostStore } from "../../state/hosts";
 import {
@@ -53,11 +53,12 @@ export async function readControls(peer: RealtimePeer, message: Request<"thread.
 export async function addQueuedInput(peer: RealtimePeer, message: Request<"thread.queue.add">) {
   const host = requireRecord(hostStore.getWithSecret(message.hostId), "Host not found");
   const { threadId, deliveryId, files } = message;
-  const input = buildUserInput(message);
-  if (!input.length) throw new Error("请输入内容或添加附件");
+  if (!message.text.trim() && !files?.length && !message.images?.length)
+    throw new Error("请输入内容或添加附件");
   const receipt = await recordNativeDelivery(host, threadId, deliveryId, "queue", () =>
-    threadBroker.withNativeThreadWriter(host, threadId, (client) =>
-      sendWithUploadedFiles(client, host.id, threadId, files, async () => {
+    threadBroker.withNativeThreadWriter(host, threadId, async (client) => {
+      const input = await prepareNativeTurnInput(host.id, message);
+      return sendWithUploadedFiles(client, host.id, threadId, files, async () => {
         await client.request(
           "thread/queue/add",
           { threadId, input, clientUserMessageId: deliveryId },
@@ -65,8 +66,8 @@ export async function addQueuedInput(peer: RealtimePeer, message: Request<"threa
           nativeQueueAddResult.parse,
         );
         return null;
-      }),
-    ),
+      });
+    }),
   );
   sendRealtimePeerMessage(peer, {
     type: "thread.delivery.state",
