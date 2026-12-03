@@ -306,14 +306,13 @@ async function verifyPastedText(page, origin) {
   const editor = page.locator('.chat-composer-region [data-lexical-editor="true"]');
   const chip = page.locator('[data-composer-attachment-kind="file"]');
   const threshold = 15 * 1024;
-  const shortText = "短".repeat(threshold - 1);
-  await pastePlainText(editor, shortText);
-  assert.equal(await editor.textContent(), shortText);
-  assert.equal(await chip.count(), 0);
-
-  await editor.fill("");
-  const prompt = mobile ? "" : "请读取我粘贴的文本。";
-  if (prompt) await pastePlainText(editor, prompt);
+  // 桌面保留阈值以下的粘贴作为现有正文，避免 fill 清空 DOM 后 Lexical 仍恢复旧草稿。
+  const prompt = mobile ? "" : "短".repeat(threshold - 1);
+  if (prompt) {
+    await pastePlainText(editor, prompt);
+    assert((await editor.textContent()) === prompt, "Short text should enter the editor");
+    assert.equal(await chip.count(), 0);
+  }
   const prefix = "\uFEFF中文🙂\r\n下一行\n";
   const suffix = "\r最后一行";
   // 手机验证阈值等号；桌面验证跨上传分片的完整文本，覆盖预览截断与 UTF-8 字节保真。
@@ -329,7 +328,7 @@ async function verifyPastedText(page, origin) {
     const chipText = await chip.innerText();
     assert(chipText.includes("粘贴文本"));
     assert(chipText.includes("4 行"));
-    assert.equal(await editor.textContent(), prompt);
+    assert((await editor.textContent()) === prompt, "Long paste should preserve the editor text");
     assert(await send.isDisabled());
     assert.equal(commands.filter(({ type }) => type === "thread.start").length, 0);
   } finally {
@@ -354,7 +353,7 @@ async function verifyPastedText(page, origin) {
   const turns = commands.filter(({ type }) => type === "turn.start");
   assert.equal(turns.length, 1);
   assert.equal(turns[0].hostId, hostId);
-  assert.equal(turns[0].text, prompt);
+  assert(turns[0].text === prompt, "Turn should send the existing editor text");
   assert.deepEqual(turns[0].files, [
     {
       path: uploadedTextPath,
@@ -407,11 +406,13 @@ async function verifyNativeHistory(page, origin) {
   await embedded.click();
   const embeddedPreview = page.getByRole("dialog").getByRole("img", { name: embeddedName });
   await embeddedPreview.waitFor();
-  const originalDigest = await embeddedPreview.evaluate(async (img) => {
+  const original = await embeddedPreview.evaluate(async (img) => {
     await img.decode();
     const data = await window.imageFixtureBlobs.get(img.src).arrayBuffer();
-    return new Uint8Array(await crypto.subtle.digest("SHA-256", data)).toHex();
+    return new Uint8Array(data).toBase64();
   });
+  // 局域网 HTTP 没有 Web Crypto 摘要，取回预览的原始字节后在测试进程中校验。
+  const originalDigest = createHash("sha256").update(Buffer.from(original, "base64")).digest("hex");
   assert.equal(originalDigest, createHash("sha256").update(embeddedPng).digest("hex"));
   await page.reload();
   await verifyThumbnail(page, nativeName);
