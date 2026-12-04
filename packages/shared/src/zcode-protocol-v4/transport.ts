@@ -1091,8 +1091,9 @@ export const v4AttachmentReadResultSchema = z
           value.startsWith("image/") ||
           value.startsWith("video/") ||
           value.split(";", 1)[0]?.trim().toLowerCase() === "application/pdf" ||
-          value.split(";", 1)[0]?.trim().toLowerCase() === "text/plain",
-        "attachment preview only supports image/video/pdf/plain text types",
+          value.split(";", 1)[0]?.trim().toLowerCase() === "text/plain" ||
+          value === "application/octet-stream",
+        "attachment read only supports image/video/pdf/plain text/binary types",
       ),
     totalBytes: z.number().int().nonnegative().max(PROTOCOL_V4_LIMITS.attachmentPreviewMaxBytes),
     nextOffset: z.number().int().positive().nullable(),

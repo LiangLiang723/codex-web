@@ -7677,6 +7677,8 @@ const jaJP: Record<string, string> = {
   "chat.attachments.preview.open": "画像のプレビューを開く",
   "chat.attachments.preview.openVideo": "動画のプレビューを開く",
   "chat.attachments.preview.openText": "テキストの添付ファイルを開く",
+  "chat.attachments.preview.downloadFile": "添付ファイルをダウンロード",
+  "chat.attachments.preview.fileUnavailable": "添付ファイルを読み込めません。現在のホストでファイルにアクセスでき、サイズが上限内であることを確認してください。",
   "chat.attachments.topicHistory": "トピックの履歴 · {count} 件のメッセージ",
   "chat.attachments.preview.openPdf": "PDF のプレビューを開く",
   "chat.attachments.preview.title": "画像のプレビュー",

@@ -7,7 +7,7 @@ import {
 import { z } from "zod";
 import type { Gateway, Message } from "./gateway.js";
 import {
-  isNativeUpload,
+  isNativeClipboardUpload,
   nativeImageMimeType,
   readNativeAttachmentInput,
   readNativeFileInput,
@@ -173,15 +173,16 @@ function externalImage(url: string) {
   }
 }
 
-type AttachmentEntry = { path: string; name: string; isImage?: boolean };
+type AttachmentEntry = { path: string; name: string; isImage?: boolean; sourceKind?: "clipboard-text" };
 type AttachmentLink = { href: string; fileName: string };
 
 function fileAttachment(file: AttachmentEntry): AttachmentRef {
-  const pasted = /^pasted-text-[0-9]{8}-[0-9]{6}\.txt$/u.test(file.name) && isNativeUpload(file);
+  const pasted = isNativeClipboardUpload(file);
+  const contentType = /\.pdf$/iu.test(file.name) ? "application/pdf" : "application/octet-stream";
   return {
     ref: file.path,
     fileName: file.name,
-    mime: pasted ? "text/plain" : "application/octet-stream",
+    mime: pasted ? "text/plain" : contentType,
     bytes: 0,
     ...(pasted ? { sourceKind: "clipboard-text" } : {}),
   };
@@ -328,22 +329,22 @@ export async function readNativeAttachmentChunk(
     .flatMap((turn) => array(turn.items))
     .filter((item) => item.type === "userMessage")
     .flatMap((item) => projectNativeUserAttachments(item.content).attachments)
-    .find((file) =>
-      file.ref === path && (file.mime.startsWith("image/") || file.sourceKind === "clipboard-text"),
-    );
+    .find((file) => file.ref === path);
   if (!attachment) throw Error("fault.attachment.previewUnavailable");
   const fileStat = await gateway.request(
     "/api/selfhost/workspace",
     z.object({
       value: z.object({
         type: z.literal("file"),
-        size: z.number().int().positive().max(PROTOCOL_V4_LIMITS.attachmentMaxBytes),
+        size: z.number().int().nonnegative().max(PROTOCOL_V4_LIMITS.attachmentMaxBytes),
       }),
     }),
     "POST",
     { hostId, channel: "file", method: "stat", args: [{ path }] },
   );
   const totalBytes = fileStat.value.size;
+  if (totalBytes === 0 && offset === 0)
+    return { dataBase64: "", mediaType: attachment.mime, totalBytes, nextOffset: null };
   if (offset >= totalBytes) throw Error("fault.attachment.previewOffsetMismatch");
   const length = Math.min(limit, totalBytes - offset);
   const { value } = await gateway.request(

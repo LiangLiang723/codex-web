@@ -7645,6 +7645,8 @@ const ruRU: Record<string, string> = {
   "chat.attachments.preview.open": "Открыть превью изображения",
   "chat.attachments.preview.openVideo": "Открыть превью видео",
   "chat.attachments.preview.openText": "Открыть текстовое вложение",
+  "chat.attachments.preview.downloadFile": "Скачать вложение",
+  "chat.attachments.preview.fileUnavailable": "Не удалось прочитать вложение. Проверьте, доступен ли файл на текущем хосте и не превышает ли он допустимый размер.",
   "chat.attachments.topicHistory": "История темы · сообщений: {count}",
   "chat.attachments.preview.openPdf": "Открыть превью PDF",
   "chat.attachments.preview.title": "Превью изображения",

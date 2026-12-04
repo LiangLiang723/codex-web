@@ -97,7 +97,27 @@ try {
     { name: "missing.png", path: "/fixture/missing.png", mimeType: "image/png", isImage: true, size: 1 },
     { name: "large.png", path: "/fixture/large.png", mimeType: "image/png", isImage: true, size: 20 * 1024 * 1024 },
   ];
-  const material = { text: "对照引用", files, images: files.slice(1).map(({ path }) => ({ path })) };
+  const pasted = {
+    name: "pasted.txt",
+    path: "/fixture/.codex/attachments/00000000-0000-4000-8000-000000000001/pasted.txt",
+    mimeType: "text/plain",
+    isImage: false,
+    size: 12,
+    sourceKind: "clipboard-text",
+  };
+  const material = { text: "对照引用", files: [...files, pasted], images: files.slice(1).map(({ path }) => ({ path })) };
+  for (const type of ["turn.start", "turn.steer", "thread.queue.add"]) {
+    const message = realtimeClientMessageSchema.parse({
+      type,
+      requestId: "fixture",
+      deliveryId: "00000000-0000-4000-8000-000000000002",
+      hostId: host.id,
+      threadId,
+      ...(type === "turn.steer" ? { expectedTurnId: turnId } : {}),
+      ...material,
+    });
+    assert.equal(message.files.at(-1).sourceKind, "clipboard-text");
+  }
   const native = await prepareNativeTurnInput(host.id, material);
   assert.deepEqual(native.slice(1), [
     { type: "image", url: `data:image/png;base64,${png.toString("base64")}` },
@@ -105,6 +125,7 @@ try {
     { type: "localImage", path: files[3].path },
   ]);
   assert(native[0].text.includes("## 资料.md: /fixture/资料.md\n\n"));
+  assert(native[0].text.includes(`\n# Files pasted by the user:\n\n## "pasted.txt": ${pasted.path}\n`));
   assert.match(native[0].text, /## My request:\n对照引用$/u);
   assert.deepEqual(reads.map(({ path }) => path), files.slice(1, 3).map(({ path }) => path));
   assert(reads.every(({ host }) => host.id === 1));

@@ -1,0 +1,19 @@
+--- a/shared/types/files.ts
++++ b/shared/types/files.ts
+@@ -16,6 +16,7 @@
+   mimeType?: string | null;
+   size: number;
+   isImage: boolean;
++  sourceKind?: "clipboard-text";
+ }
+ 
+ export interface UploadResult {
+--- a/shared/runtime/uploaded-file.ts
++++ b/shared/runtime/uploaded-file.ts
+@@ -8,5 +8,6 @@
+     mimeType: z.string().nullable().optional(),
+     size: z.number().int().nonnegative(),
+     isImage: z.boolean(),
++    sourceKind: z.literal("clipboard-text").optional(),
+   })
+   .strict();

@@ -96,6 +96,25 @@ try {
   const literal = prefix + "示例清单";
   assert.equal(projectNativeUserAttachments(nativeUserInputItems({ text: literal })).text, literal);
   assert.equal(projectNativeUserAttachments([{ type: "text", text: literal }]).text, literal);
+  const pasteName = "已粘贴的文本.txt";
+  const pastePath = `/qa/.codex/attachments/00000000-0000-4000-8000-000000000001/${pasteName}`;
+  const nativePaste = `\n# Files pasted by the user:\n\n## "日志片段: /work/notes...": ${pastePath}\n\n## My request:\n看看这段话`;
+  const nativePasteProjection = projectNativeUserAttachments([{ type: "text", text: nativePaste }]);
+  assert.equal(nativePasteProjection.text, "看看这段话");
+  assert.deepEqual(nativePasteProjection.attachments, [{
+    ref: pastePath, fileName: pasteName, mime: "text/plain", bytes: 0, sourceKind: "clipboard-text",
+  }]);
+  assert.equal(projectNativeUserAttachments(nativeUserInputItems({ text: nativePaste })).text, nativePaste);
+  const unrecognized = nativePaste.replace("/attachments/", "/examples/");
+  assert.equal(projectNativeUserAttachments([{ type: "text", text: unrecognized }]).text, unrecognized);
+  const mixedInput = nativeUserInputItems({
+    ...input,
+    files: [...input.files, { name: pasteName, path: pastePath, sourceKind: "clipboard-text" }],
+  });
+  assert.match(mixedInput[0].text, /\n# Files pasted by the user:\n\n## "已粘贴的文本\.txt": /u);
+  const mixed = projectNativeUserAttachments(mixedInput);
+  assert.equal(mixed.text, text);
+  assert.deepEqual(mixed.attachments.map(({ fileName }) => fileName), ["a.txt", "photo.png", pasteName]);
   let writes = 0;
   const bridge = new AttachmentBridge(
     { fetch: async () => Response.json({ files: [{ path: "/uploads/" + ++writes }] }) },

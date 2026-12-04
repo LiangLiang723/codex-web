@@ -7501,6 +7501,8 @@ const koKR: Record<string, string> = {
   "chat.attachments.preview.open": "이미지 미리 보기 열기",
   "chat.attachments.preview.openVideo": "동영상 미리 보기 열기",
   "chat.attachments.preview.openText": "텍스트 첨부 파일 열기",
+  "chat.attachments.preview.downloadFile": "첨부 파일 다운로드",
+  "chat.attachments.preview.fileUnavailable": "첨부 파일을 읽을 수 없습니다. 현재 호스트에서 파일에 접근할 수 있고 크기가 제한 이내인지 확인하세요.",
   "chat.attachments.topicHistory": "주제 기록 · 메시지 {count}개",
   "chat.attachments.preview.openPdf": "PDF 미리 보기 열기",
   "chat.attachments.preview.title": "이미지 미리 보기",

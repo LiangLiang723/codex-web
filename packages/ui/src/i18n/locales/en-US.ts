@@ -8071,6 +8071,8 @@ const enUS: Record<string, string> = {
   "chat.attachments.preview.open": "Open image preview",
   "chat.attachments.preview.openVideo": "Open video preview",
   "chat.attachments.preview.openText": "Open text attachment",
+  "chat.attachments.preview.downloadFile": "Download attachment",
+  "chat.attachments.preview.fileUnavailable": "Unable to read this attachment. Check that the file is accessible on the current host and within the size limit.",
   "chat.attachments.topicHistory": "Topic history · {count} messages",
   "chat.attachments.preview.openPdf": "Open PDF preview",
   "chat.attachments.preview.title": "Image preview",

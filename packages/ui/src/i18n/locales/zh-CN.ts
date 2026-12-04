@@ -7655,6 +7655,8 @@ const zhCN: Record<string, string> = {
   "chat.attachments.preview.open": "打开图片预览",
   "chat.attachments.preview.openVideo": "打开视频预览",
   "chat.attachments.preview.openText": "打开文本附件",
+  "chat.attachments.preview.downloadFile": "下载附件",
+  "chat.attachments.preview.fileUnavailable": "无法读取附件。请确认文件在当前主机上可访问，且大小在限额内。",
   "chat.attachments.topicHistory": "话题历史 · {count} 条消息",
   "chat.attachments.preview.openPdf": "打开 PDF 预览",
   "chat.attachments.preview.title": "图片预览",

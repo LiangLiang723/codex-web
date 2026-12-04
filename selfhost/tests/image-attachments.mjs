@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { crc32 } from "node:zlib";
@@ -17,6 +17,10 @@ const legacyThreadId = "legacy-text-fixture";
 const nativeName = "desktop-image.png";
 const embeddedName = "client-paste.png";
 const nativeDocument = "client-notes.md";
+const nativeDocumentText = "# 客户端文档\n可读取的 Markdown 内容。\n";
+const nativeBinary = "client-data.bin";
+const nativeBinaryBytes = Buffer.from([0, 255, 17, 0, 220]);
+const missingFile = "missing.bin";
 const selectedDocument = "设备文档 (一).pdf";
 const remoteDocument = "远程 资料 (一).md";
 const externalName = "external-image.png";
@@ -29,6 +33,19 @@ const legacyName = "pasted-text-20261201-123000.txt";
 const legacyPath = `${uploadDirectory}/${legacyName}`;
 const legacyText = "上传后的历史附件内容";
 const legacyManifest = JSON.stringify({ files: [{ name: legacyName, path: legacyPath }] });
+const nativePasteName = "已粘贴的文本.txt";
+const nativePastePath = `${uploadDirectory}/${nativePasteName}`;
+const nativePasteContent = "从客户端粘贴的正文\n后续一行\n";
+const nativePasteRequest = "查看原装粘贴内容";
+const nativePasteText = [
+  "",
+  "# Files pasted by the user:",
+  "",
+  `## "日志包含: /a/local/path 和更多内容...": ${nativePastePath}`,
+  "",
+  "## My request:",
+  nativePasteRequest,
+].join("\n");
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR4nGNgaPjwH4xhDABQ1Am9Enjc5wAAAABJRU5ErkJggg==",
   "base64",
@@ -57,6 +74,10 @@ const nativeText = [
   "Image attachment: true",
   "",
   `## ${nativeDocument}: ${cwd}/${nativeDocument}`,
+  "",
+  `## ${nativeBinary}: ${cwd}/${nativeBinary}`,
+  "",
+  `## ${missingFile}: ${cwd}/${missingFile}`,
   "",
   `## ${embeddedName}: ${uploadDirectory}/${embeddedName}`,
   "Image attachment: true",
@@ -97,7 +118,13 @@ async function fixture(page, origin) {
   const commands = [];
   const uploads = [];
   const fileReads = [];
-  const storedFiles = new Map([[nativePath, png], [legacyPath, Buffer.from(legacyText)]]);
+  const storedFiles = new Map([
+    [nativePath, png],
+    [legacyPath, Buffer.from(legacyText)],
+    [nativePastePath, Buffer.from(nativePasteContent)],
+    [`${cwd}/${nativeDocument}`, Buffer.from(nativeDocumentText)],
+    [`${cwd}/${nativeBinary}`, nativeBinaryBytes],
+  ]);
   const commit = Promise.withResolvers();
   let sent;
   let sentContent;
@@ -248,7 +275,9 @@ async function fixture(page, origin) {
                           { ...user, content: [{ type: "text", text: legacyManifest, text_elements: [] }] },
                           { ...user, id: "literal-json", content: nativeUserInputItems({ text: legacyManifest }) },
                         ]
-                      : liveAttachment ? [] : [user],
+                      : liveAttachment ? [] : call.threadId === nativeThreadId
+                        ? [user, { ...user, id: "native-paste", content: [{ type: "text", text: nativePasteText, text_elements: [] }] }]
+                        : [user],
                   },
                 ],
               },
@@ -466,6 +495,7 @@ async function verifyPastedText(page, origin) {
       mimeType: "text/plain",
       size: upload.bytes.byteLength,
       isImage: false,
+      sourceKind: "clipboard-text",
     },
   ]);
   const attachment = await sentTextAttachment(page, upload.name);
@@ -501,6 +531,34 @@ async function verifyLegacyText(page, origin) {
   await literal.waitFor();
   assert.equal(await literal.count(), 1);
   await openSentText(page, attachment, legacyText);
+}
+
+async function verifyNativeFiles(page, origin) {
+  const { fileReads } = await fixture(page, origin);
+  await page.goto(workspaceUrl(origin, nativeThreadId));
+  await page.getByText(nativePasteRequest, { exact: true }).waitFor();
+  const pasted = await sentTextAttachment(page, nativePasteName);
+  assert.equal(await page.getByText("# Files pasted by the user:", { exact: false }).count(), 0);
+  assert(!fileReads.some(({ path }) => path === nativePastePath || path === `${cwd}/${nativeDocument}`));
+  await openSentText(page, pasted, nativePasteContent);
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await openSentText(page, await sentTextAttachment(page, nativeDocument), nativeDocumentText);
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  const binary = await sentTextAttachment(page, nativeBinary);
+  const downloadEvent = page.waitForEvent("download");
+  await binary.and(page.getByRole("button", { name: "下载附件" })).click();
+  const download = await downloadEvent;
+  assert.equal(download.suggestedFilename(), nativeBinary);
+  assert((await readFile(await download.path())).equals(nativeBinaryBytes));
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  const missing = await sentTextAttachment(page, missingFile);
+  await missing.and(page.getByRole("button", { name: "下载附件" })).click();
+  await page.getByRole("dialog").getByRole("alert").filter({ hasText: "无法读取附件" }).waitFor();
+  assert(fileReads.every(({ hostId: id }) => id === hostId));
+  await page.reload();
+  await openSentText(page, await sentTextAttachment(page, nativePasteName), nativePasteContent);
 }
 
 async function verifyNativeHistory(page, origin) {
@@ -596,7 +654,7 @@ try {
   const failures = [];
   try {
     for (const width of [1480, 390]) {
-      for (const verify of [verifyDraftUpload, verifyMixedAttachments, verifyPastedText, verifyLegacyText, verifyNativeHistory]) {
+      for (const verify of [verifyDraftUpload, verifyMixedAttachments, verifyPastedText, verifyLegacyText, verifyNativeHistory, verifyNativeFiles]) {
         const page = await browser.newPage({
           viewport: { width, height: 900 },
           isMobile: width < 600,
