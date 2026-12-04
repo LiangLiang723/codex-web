@@ -8,6 +8,6 @@ export const imagePreviewEditorModule = {
     "../hooks/useImageFilePreview.ts",
     "../lib/copyPreviewImage.ts",
     "../lib/imagePreviewDownload.ts",
-    "../v4/ConversationImageFileMention.tsx",
+    "../v4/ConversationFileMention.tsx",
   ],
 } as const;

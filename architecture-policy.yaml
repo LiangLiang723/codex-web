@@ -1497,7 +1497,7 @@ modules:
       - packages/ui/src/hooks/useImageFilePreview.ts
       - packages/ui/src/lib/copyPreviewImage.ts
       - packages/ui/src/lib/imagePreviewDownload.ts
-      - packages/ui/src/v4/ConversationImageFileMention.tsx
+      - packages/ui/src/v4/ConversationFileMention.tsx
     managed: true
     requires: [ui, shared, ui-file-menu]
     publicEntrypoints:
@@ -1506,7 +1506,7 @@ modules:
       - packages/ui/src/hooks/useImageFilePreview.ts
       - packages/ui/src/lib/copyPreviewImage.ts
       - packages/ui/src/lib/imagePreviewDownload.ts
-      - packages/ui/src/v4/ConversationImageFileMention.tsx
+      - packages/ui/src/v4/ConversationFileMention.tsx
     layers:
       ui: .
     owner: conversation

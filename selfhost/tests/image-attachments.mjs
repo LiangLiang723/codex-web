@@ -16,8 +16,28 @@ const newThreadId = "draft-image-fixture";
 const legacyThreadId = "legacy-text-fixture";
 const nativeName = "desktop-image.png";
 const embeddedName = "client-paste.png";
+const corruptImageName = "corrupt-image.png";
+const corruptImageBytes = Buffer.from("Invalid PNG contents");
 const nativeDocument = "client-notes.md";
 const nativeDocumentText = "# 客户端文档\n可读取的 Markdown 内容。\n";
+const inlineReadme = "README.md";
+const inlineReadmeText = "# 工作区说明\n仅有正文引用的 Markdown 文件。\n";
+const nativePdf = "client-manual.pdf";
+const pdfStream = "BT /F1 14 Tf 20 100 Td (Preview fixture) Tj ET";
+const pdfObjects = [
+  "<< /Type /Catalog /Pages 2 0 R >>",
+  "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+  "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 160 140] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+  `<< /Length ${pdfStream.length} >>\nstream\n${pdfStream}\nendstream`,
+  "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+];
+let pdfSource = "%PDF-1.4\n";
+const pdfOffsets = pdfObjects.map((object, index) => {
+  const offset = pdfSource.length;
+  pdfSource += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  return String(offset).padStart(10, "0") + " 00000 n \n";
+});
+const nativePdfBytes = Buffer.from(pdfSource + `xref\n0 6\n0000000000 65535 f \n${pdfOffsets.join("")}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${pdfSource.length}\n%%EOF\n`);
 const nativeBinary = "client-data.bin";
 const nativeBinaryBytes = Buffer.from([0, 255, 17, 0, 220]);
 const missingFile = "missing.bin";
@@ -27,6 +47,7 @@ const externalName = "external-image.png";
 const externalUrl = `https://history-image.invalid/${externalName}?fixture=1`;
 const draftName = "web-image.png";
 const nativePath = `/tmp/${nativeName}`;
+const corruptImagePath = `/tmp/${corruptImageName}`;
 const uploadDirectory = "/fixture/.codex/attachments/00000000-0000-4000-8000-000000000001";
 const uploadedPath = `${uploadDirectory}/${draftName}`;
 const legacyName = "pasted-text-20261201-123000.txt";
@@ -73,7 +94,12 @@ const nativeText = [
   `## ${nativeName}: ${nativePath}`,
   "Image attachment: true",
   "",
+  `## ${corruptImageName}: ${corruptImagePath}`,
+  "Image attachment: true",
+  "",
   `## ${nativeDocument}: ${cwd}/${nativeDocument}`,
+  "",
+  `## ${nativePdf}: ${cwd}/${nativePdf}`,
   "",
   `## ${nativeBinary}: ${cwd}/${nativeBinary}`,
   "",
@@ -120,9 +146,12 @@ async function fixture(page, origin) {
   const fileReads = [];
   const storedFiles = new Map([
     [nativePath, png],
+    [corruptImagePath, corruptImageBytes],
     [legacyPath, Buffer.from(legacyText)],
     [nativePastePath, Buffer.from(nativePasteContent)],
     [`${cwd}/${nativeDocument}`, Buffer.from(nativeDocumentText)],
+    [`${cwd}/${inlineReadme}`, Buffer.from(inlineReadmeText)],
+    [`${cwd}/${nativePdf}`, nativePdfBytes],
     [`${cwd}/${nativeBinary}`, nativeBinaryBytes],
   ]);
   const commit = Promise.withResolvers();
@@ -250,6 +279,7 @@ async function fixture(page, origin) {
               ? [
                   { type: "text", text: nativeText },
                   { type: "localImage", path: nativePath },
+                  { type: "localImage", path: corruptImagePath },
                   { type: "image", url: embeddedUrl },
                   { type: "image", url: externalUrl },
                   { type: "image", url: "data:image/svg+xml;base64,PHN2Zy8+" },
@@ -276,7 +306,11 @@ async function fixture(page, origin) {
                           { ...user, id: "literal-json", content: nativeUserInputItems({ text: legacyManifest }) },
                         ]
                       : liveAttachment ? [] : call.threadId === nativeThreadId
-                        ? [user, { ...user, id: "native-paste", content: [{ type: "text", text: nativePasteText, text_elements: [] }] }]
+                        ? [
+                            user,
+                            { ...user, id: "native-paste", content: [{ type: "text", text: nativePasteText, text_elements: [] }] },
+                            { ...user, id: "inline-file", content: [{ type: "text", text: `[README.md](./README.md) [${nativePdf}](./${nativePdf}) 行内文件引用`, text_elements: [] }] },
+                          ]
                         : [user],
                   },
                 ],
@@ -533,6 +567,15 @@ async function verifyLegacyText(page, origin) {
   await openSentText(page, attachment, legacyText);
 }
 
+async function downloadFromDialog(page, filename, bytes, label = "下载附件") {
+  const downloadEvent = page.waitForEvent("download");
+  await page.getByRole("dialog").getByRole("button", { name: label, exact: true }).click();
+  const download = await downloadEvent;
+  assert.equal(download.suggestedFilename(), filename);
+  assert((await readFile(await download.path())).equals(bytes));
+  assert(await page.getByRole("dialog").isVisible());
+}
+
 async function verifyNativeFiles(page, origin) {
   const { fileReads } = await fixture(page, origin);
   await page.goto(workspaceUrl(origin, nativeThreadId));
@@ -541,20 +584,45 @@ async function verifyNativeFiles(page, origin) {
   assert.equal(await page.getByText("# Files pasted by the user:", { exact: false }).count(), 0);
   assert(!fileReads.some(({ path }) => path === nativePastePath || path === `${cwd}/${nativeDocument}`));
   await openSentText(page, pasted, nativePasteContent);
+  await downloadFromDialog(page, nativePasteName, Buffer.from(nativePasteContent));
   await page.keyboard.press("Escape");
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   await openSentText(page, await sentTextAttachment(page, nativeDocument), nativeDocumentText);
   await page.keyboard.press("Escape");
   await page.getByRole("dialog").waitFor({ state: "hidden" });
+  const readme = page.getByRole("button", { name: /打开文件预览.*README\.md/u });
+  await readme.click();
+  const inlinePreview = page.getByRole("dialog").locator("pre");
+  await inlinePreview.waitFor();
+  assert.equal(await inlinePreview.textContent(), inlineReadmeText);
+  await downloadFromDialog(page, inlineReadme, Buffer.from(inlineReadmeText));
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: /打开文件预览.*client-manual\.pdf/u }).click();
+  await page.getByRole("dialog").locator("canvas").waitFor();
+  await downloadFromDialog(page, nativePdf, nativePdfBytes);
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  const pdf = await sentTextAttachment(page, nativePdf);
+  await pdf.and(page.getByRole("button", { name: "打开 PDF 预览" })).click();
+  await page.getByRole("dialog").locator("canvas").waitFor();
+  await downloadFromDialog(page, nativePdf, nativePdfBytes);
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
   const binary = await sentTextAttachment(page, nativeBinary);
-  const downloadEvent = page.waitForEvent("download");
-  await binary.and(page.getByRole("button", { name: "下载附件" })).click();
-  const download = await downloadEvent;
-  assert.equal(download.suggestedFilename(), nativeBinary);
-  assert((await readFile(await download.path())).equals(nativeBinaryBytes));
+  let downloads = 0;
+  page.on("download", () => downloads++);
+  await binary.and(page.getByRole("button", { name: "打开文件预览" })).click();
+  await page.getByRole("dialog").getByText("此文件无法预览。", { exact: true }).waitFor();
+  assert.equal(downloads, 0);
+  assert(!fileReads.some(({ path }) => path === `${cwd}/${nativeBinary}`));
+  await downloadFromDialog(page, nativeBinary, nativeBinaryBytes);
+  assert.equal(downloads, 1);
+  await page.keyboard.press("Escape");
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   const missing = await sentTextAttachment(page, missingFile);
-  await missing.and(page.getByRole("button", { name: "下载附件" })).click();
+  await missing.and(page.getByRole("button", { name: "打开文件预览" })).click();
+  await page.getByRole("dialog").getByRole("button", { name: "下载附件" }).click();
   await page.getByRole("dialog").getByRole("alert").filter({ hasText: "无法读取附件" }).waitFor();
   assert(fileReads.every(({ hostId: id }) => id === hostId));
   await page.reload();
@@ -588,7 +656,7 @@ async function verifyNativeHistory(page, origin) {
   const thumbnail = await verifyThumbnail(page, nativeName);
   const embedded = await verifyThumbnail(page, embeddedName);
   await sentTextAttachment(page, nativeDocument);
-  assert.equal(await page.locator('[data-v4-user-input-media-attachment="true"]').count(), 2);
+  assert.equal(await page.locator('[data-v4-user-input-media-attachment="true"]').count(), 3);
   await page
     .locator('[data-v4-user-input-attachment-pill="true"]')
     .getByText(externalName)
@@ -611,11 +679,19 @@ async function verifyNativeHistory(page, origin) {
   // 局域网 HTTP 没有 Web Crypto 摘要，取回预览的原始字节后在测试进程中校验。
   const originalDigest = createHash("sha256").update(Buffer.from(original, "base64")).digest("hex");
   assert.equal(originalDigest, createHash("sha256").update(embeddedPng).digest("hex"));
+  await downloadFromDialog(page, embeddedName, embeddedPng, "下载图片");
+  await page.keyboard.press("Escape");
+  await embeddedPreview.waitFor({ state: "hidden" });
+  await page.locator('[data-v4-user-input-media-attachment="true"]').filter({
+    has: page.getByRole("img", { name: corruptImageName, exact: true }),
+  }).and(page.getByRole("button")).click();
+  await page.getByRole("dialog").getByRole("alert").filter({ hasText: "此文件无法预览。" }).waitFor();
+  await downloadFromDialog(page, corruptImageName, corruptImageBytes);
   await page.reload();
   await verifyThumbnail(page, nativeName);
   await verifyThumbnail(page, embeddedName);
   assert(fileReads.length > 0);
-  assert(fileReads.every((entry) => entry.hostId === hostId && entry.path === nativePath));
+  assert(fileReads.every(({ hostId: id, path }) => id === hostId && [nativePath, corruptImagePath].includes(path)));
   assert.equal(externalRequests.length, 0);
   if (page.viewportSize().width < 600) {
     await page.getByRole("button", { name: "打开会话状态", exact: true }).click();

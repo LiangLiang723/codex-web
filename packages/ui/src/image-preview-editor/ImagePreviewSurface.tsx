@@ -44,6 +44,7 @@ export function ImagePreviewSurface({
   alt,
   filename,
   imageTestId,
+  onImageError,
   onDownload,
   downloading,
   onSaved,
@@ -519,6 +520,7 @@ export function ImagePreviewSurface({
               data-testid={imageTestId}
               draggable={false}
               className="size-full rounded-xl object-contain"
+              onError={onImageError}
               onLoad={(event) =>
                 setNatural({
                   width: event.currentTarget.naturalWidth,

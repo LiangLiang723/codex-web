@@ -1,4 +1,4 @@
-import { ConversationImageFileMention } from "@/v4/ConversationImageFileMention.js";
+import { ConversationFileMention } from "@/v4/ConversationFileMention.js";
 import type { ImageFilePreviewContext } from "@/hooks/useImageFilePreview.js";
 import { memo, useState } from "react";
 import {
@@ -101,14 +101,14 @@ function V4UserInputMention({
     );
     if (part.type === "file")
       return (
-        <ConversationImageFileMention
+        <ConversationFileMention
           href={part.href}
           label={part.label}
           context={imagePreviewContext}
           className={mentionClassName("files")}
         >
           {content}
-        </ConversationImageFileMention>
+        </ConversationFileMention>
       );
     return <span className={mentionClassName("files")}>{content}</span>;
   }

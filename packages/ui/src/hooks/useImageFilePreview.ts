@@ -31,7 +31,7 @@ export function useImageFilePreview(href: string, context?: ImageFilePreviewCont
       : resolveMarkdownFileLink(workspacePath, targetHref, {
           homePath: workspaceHomePath,
         });
-    return target && isImagePreviewPath(target.path) ? target.path : undefined;
+    return target?.path;
   }, [href, workspacePath, workspaceHomePath]);
   const workspaceKey = context?.workspaceIdentity?.trim() || workspacePath || "";
   const key = JSON.stringify([workspaceKey, context?.workspaceRemoteSessionId ?? "", path]);
@@ -48,7 +48,7 @@ export function useImageFilePreview(href: string, context?: ImageFilePreviewCont
     };
   }, [key, services]);
   const open = useCallback(async () => {
-    if (!path || !services || pending.current) return;
+    if (!path || !services || !isImagePreviewPath(path) || pending.current) return;
     const request = ++sequence.current;
     pending.current = true;
     setState({ key, loading: true, error: false });
@@ -81,7 +81,9 @@ export function useImageFilePreview(href: string, context?: ImageFilePreviewCont
     setState(null);
   }, []);
   return {
-    available: Boolean(path && services),
+    available: Boolean(path && services && isImagePreviewPath(path)),
+    path,
+    key,
     state: state?.key === key ? state : null,
     open,
     close,

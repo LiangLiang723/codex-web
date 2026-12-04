@@ -1,4 +1,4 @@
-import type { IPlatformService } from "@zcode/shared";
+import type { IPlatformService, SaveFileRequest } from "@zcode/shared";
 
 export interface ImagePreviewDialogItem {
   alt: string;
@@ -7,6 +7,7 @@ export interface ImagePreviewDialogItem {
   loading?: boolean;
   mediaType?: string;
   src?: string;
+  readForDownload?: (signal: AbortSignal) => Promise<ArrayBuffer | string>;
 }
 
 interface PreviewOffset {
@@ -90,8 +91,7 @@ export function sanitizeImageSourceForLog(source: string) {
   if (source.startsWith("data:")) return "data-url";
   try {
     const url = new URL(source);
-    url.username = "";
-    url.password = "";
+    if (url.host) return `${url.protocol}//${url.host}${url.pathname}`;
     url.search = "";
     url.hash = "";
     return url.toString();
@@ -153,20 +153,37 @@ function startBrowserNativeDownload(source: string) {
   link.remove();
 }
 
+async function saveImageDownload(
+  saveFile: NonNullable<IPlatformService["saveFile"]>,
+  request: SaveFileRequest,
+): Promise<{ kind: "saved"; path: string } | { kind: "started" } | { kind: "canceled" }> {
+  const result = await saveFile(request);
+  if (result.canceled) return { kind: "canceled" };
+  if (!result.success) throw new Error(result.error || "save_failed");
+  // Web 接受下载请求后没有可供本机打开的路径。
+  return result.path ? { kind: "saved", path: result.path } : { kind: "started" };
+}
+
 export async function downloadImagePreview(
   item: ImagePreviewDialogItem,
   saveFile?: IPlatformService["saveFile"],
+  signal?: AbortSignal,
 ): Promise<{ kind: "saved"; path: string } | { kind: "started" } | { kind: "canceled" }> {
   if (!item.src) throw new ImageDownloadError("download_failed");
+  if (saveFile && item.readForDownload && signal) {
+    // 自托管 CSP 禁止 fetch 预览用的 Blob URL；下载通过当前会话读取原文件。
+    const original = await item.readForDownload(signal);
+    signal.throwIfAborted();
+    const suggestedName = item.filename || item.alt;
+    return saveImageDownload(saveFile, typeof original === "string"
+      ? { sourceUrl: original, suggestedName }
+      : { data: original, suggestedName });
+  }
   if (saveFile && isHttpSource(item.src)) {
-    const result = await saveFile({
+    return saveImageDownload(saveFile, {
       sourceUrl: item.src,
       suggestedName: imageDownloadFilename(item),
     });
-    if (result.canceled) return { kind: "canceled" };
-    if (!result.success) throw new Error(result.error || "save_failed");
-    // Web 保存成功只表示浏览器已开始下载，不会返回可供本机打开的路径。
-    return result.path ? { kind: "saved", path: result.path } : { kind: "started" };
   }
   let blob: Blob;
   try {
@@ -183,12 +200,9 @@ export async function downloadImagePreview(
     throw error;
   }
   const filename = imageDownloadFilename(item, blob.type);
+  signal?.throwIfAborted();
   if (saveFile) {
-    const result = await saveFile({ data: await blob.arrayBuffer(), suggestedName: filename });
-    if (result.canceled) return { kind: "canceled" };
-    if (!result.success) throw new Error(result.error || "save_failed");
-    // Web 保存成功只表示浏览器已开始下载，不会返回可供本机打开的路径。
-    return result.path ? { kind: "saved", path: result.path } : { kind: "started" };
+    return saveImageDownload(saveFile, { data: await blob.arrayBuffer(), suggestedName: filename });
   }
   const objectUrl = URL.createObjectURL(blob);
   const link = document.createElement("a");

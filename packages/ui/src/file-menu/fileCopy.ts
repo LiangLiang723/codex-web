@@ -6,8 +6,10 @@ const COPY_CHUNK_BYTES = 1024 * 1024;
 
 import type { FileCopySource } from "@/file-menu/contract.js";
 
-export async function readFileCopy(source: FileCopySource, path: string): Promise<ArrayBuffer> {
+export async function readFileCopy(source: FileCopySource, path: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+  signal?.throwIfAborted();
   const before = await source.stat({ path });
+  signal?.throwIfAborted();
   if (before.type !== "file") throw new Error("not_a_file");
   if (!Number.isSafeInteger(before.size) || before.size! < 0) {
     throw new Error("file_size_unavailable");
@@ -19,11 +21,13 @@ export async function readFileCopy(source: FileCopySource, path: string): Promis
   while (offset < size) {
     const length = Math.min(COPY_CHUNK_BYTES, size - offset);
     const chunk = await source.readFileRange({ path, offset, length });
+    signal?.throwIfAborted();
     if (chunk.byteLength === 0 || chunk.byteLength > length) throw new Error("file_changed");
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
   const after = await source.stat({ path });
+  signal?.throwIfAborted();
   if (after.type !== "file" || after.size !== size || before.mtimeMs !== after.mtimeMs) {
     throw new Error("file_changed");
   }

@@ -71,7 +71,10 @@ import {
 } from "@/components/ai-elements/attachments.js";
 import { ImagePreviewDialog } from "@/components/ai-elements/image-preview-dialog.js";
 import {
+  ChatFilePreviewDialog,
   ChatMediaAttachmentPreviewDialog,
+  type ChatAttachmentReader,
+  type ChatFilePreviewSource,
   type ChatMediaAttachmentPreviewTarget,
 } from "@/ChatMediaAttachmentPreviewDialog.js";
 import type { PdfViewerRangeSource } from "@/components/ui/pdf-viewer.js";
@@ -406,8 +409,28 @@ export interface ConversationRowViewProps {
 
 /**
  * 附件渲染：row 仍只保存 AttachmentRef；图片挂载时按 session/ref 分块读取缩略图，点击后复用已加载 URL 进入共享预览。
- * 自托管文件按会话引用读取，文字进预览，其余交给平台保存。
+ * 已发送附件始终按所属会话的引用读取，下载由预览框中的动作触发。
  */
+function sentAttachmentReader(
+  read: ConversationRowRenderContext["readAttachment"],
+  sessionId: string | undefined,
+  target: { rowId: number; entityId?: string; index: number },
+  attachment: AttachmentRef,
+): ChatAttachmentReader | undefined {
+  if (!read || !sessionId) return;
+  const { rowId, entityId, index } = target;
+  return async (signal) => {
+    const result = await read({
+      sessionId,
+      ref: attachment.ref,
+      mediaType: attachment.mime,
+      ...(entityId ? { target: { rowId, entityId }, attachmentIndex: index } : {}),
+      signal,
+    });
+    return "url" in result ? result.url : Uint8Array.from(result.bytes).buffer;
+  };
+}
+
 const UserInputAttachmentList = memo(function UserInputAttachmentList({
   attachments,
   attachmentIndices,
@@ -433,7 +456,6 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
   readAttachmentRange?: NonNullable<ConversationRowRenderContext["readAttachmentRange"]>;
 }) {
   const { intl } = useZCodeIntl();
-  const platform = useOptionalPlatform();
   const [previewIndex, setPreviewIndex] = useState(0);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [failedRefs, setFailedRefs] = useState<ReadonlySet<string>>(() => new Set());
@@ -444,54 +466,17 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
   const [videoPreviewRef, setVideoPreviewRef] = useState<string | null>(null);
   const [videoPreviewLoading, setVideoPreviewLoading] = useState(false);
   const [videoPreviewError, setVideoPreviewError] = useState(false);
-  const [filePreview, setFilePreview] = useState<ChatMediaAttachmentPreviewTarget | null>(null);
-  const [fileLoading, setFileLoading] = useState(false);
-  const [fileError, setFileError] = useState(false);
-  const fileReadAbort = useRef<AbortController | null>(null);
-  useEffect(() => () => fileReadAbort.current?.abort(), []);
-  const closeFilePreview = () => {
-    fileReadAbort.current?.abort();
-    fileReadAbort.current = null;
-    setFilePreview(null);
-  };
-  const openFileAttachment = async (attachment: AttachmentRef, index: number, previewText: boolean) => {
-    if (!sessionId || !readAttachment) return;
-    fileReadAbort.current?.abort();
-    const controller = new AbortController();
-    fileReadAbort.current = controller;
-    const target = { filename: attachment.fileName, mediaType: previewText ? "text/plain" : attachment.mime };
-    setFilePreview(target);
-    setFileLoading(true);
-    setFileError(false);
-    try {
-      const result = await readAttachment({
-        sessionId,
-        ref: attachment.ref,
-        mediaType: attachment.mime,
-        ...(entityId ? { target: { rowId, entityId }, attachmentIndex: index } : {}),
-        signal: controller.signal,
-      });
-      if (controller.signal.aborted) return;
-      if (!("bytes" in result)) throw new Error("Attachment bytes unavailable");
-      if (previewText) {
-        setFilePreview({ ...target, textContent: new TextDecoder().decode(result.bytes) });
-        return;
-      }
-      const saved = await platform?.saveFile?.({
-        data: Uint8Array.from(result.bytes).buffer,
-        suggestedName: attachment.fileName,
-      });
-      if (controller.signal.aborted) return;
-      if (!saved?.success && !saved?.canceled) throw new Error("Attachment save failed");
-      closeFilePreview();
-    } catch {
-      if (!controller.signal.aborted) {
-        setFileError(true);
-        logger.warn("打开已发送附件失败");
-      }
-    } finally {
-      if (!controller.signal.aborted) setFileLoading(false);
-    }
+  const [filePreview, setFilePreview] = useState<ChatFilePreviewSource | null>(null);
+  useEffect(() => setFilePreview(null), [entityId, readAttachment, rowId, sessionId]);
+  const openFileAttachment = (attachment: AttachmentRef, index: number, previewText: boolean) => {
+    const read = sentAttachmentReader(readAttachment, sessionId, { rowId, entityId, index }, attachment);
+    if (!read) return;
+    setFilePreview({
+      filename: attachment.fileName,
+      mediaType: previewText ? "text/plain" : attachment.mime,
+      preview: previewText ? "text" : "unsupported",
+      read,
+    });
   };
   const [pdfPreview, setPdfPreview] = useState<ChatMediaAttachmentPreviewTarget | null>(null);
   const [pdfPreviewLoading, setPdfPreviewLoading] = useState(false);
@@ -730,7 +715,14 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
       if (pdfPreviewUrlRef.current) URL.revokeObjectURL(pdfPreviewUrlRef.current);
       pdfPreviewUrlRef.current = null;
       setPdfPreviewRef(ref);
-      setPdfPreview({ filename: attachment.fileName, mediaType: "application/pdf" });
+      const previewTarget = {
+        filename: attachment.fileName,
+        mediaType: "application/pdf",
+        readForDownload: sentAttachmentReader(
+          readAttachment, sessionId, { rowId, entityId, index: attachmentIndex }, attachment,
+        ),
+      };
+      setPdfPreview(previewTarget);
       setPdfPreviewLoading(true);
       setPdfPreviewError(false);
       try {
@@ -761,7 +753,7 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
           };
           if (pdfPreviewRequestRef.current !== requestId) return;
           setPdfPreview({
-            filename: attachment.fileName,
+            ...previewTarget,
             mediaType: firstRange.mediaType,
             pdfSource: source,
           });
@@ -783,7 +775,7 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
               );
         if (!("url" in result)) pdfPreviewUrlRef.current = url;
         setPdfPreview({
-          filename: attachment.fileName,
+          ...previewTarget,
           mediaType: result.mediaType,
           url,
         });
@@ -819,13 +811,14 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
     );
   }
   if (visibleAttachments.length === 0) return null;
+  const canReadNativeMedia = selfHostedBuild && Boolean(sessionId && readAttachment);
   const previewEntries = (attachments ?? []).flatMap((attachment, index) => {
     const isImage = attachment.mime.startsWith("image/");
     const isVideo = attachment.mime.startsWith("video/");
     if (!isImage && !isVideo) return [];
     const ref = attachment.previewRef ?? attachment.ref;
     const src = thumbnailUrls.get(ref);
-    if (isImage && !src) return [];
+    if (isImage && !src && !canReadNativeMedia) return [];
     return [
       {
         attachment,
@@ -834,16 +827,21 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
       },
     ];
   });
-  const previewItems = previewEntries.map(({ attachment }) => {
+  const previewItems = previewEntries.map(({ attachment, persistedAttachmentIndex }) => {
     const ref = attachment.previewRef ?? attachment.ref;
     const isVideo = attachment.mime.startsWith("video/");
+    const src = isVideo && videoPreviewRef === ref ? videoPreview?.url : thumbnailUrls.get(ref);
+    const error = isVideo ? videoPreviewRef === ref && videoPreviewError : failedRefs.has(ref);
     return {
       alt: attachment.fileName,
       filename: attachment.fileName,
       mediaType: attachment.mime,
-      src: isVideo && videoPreviewRef === ref ? videoPreview?.url : thumbnailUrls.get(ref),
-      loading: isVideo && videoPreviewRef === ref && videoPreviewLoading,
-      error: isVideo && videoPreviewRef === ref && videoPreviewError,
+      src,
+      loading: isVideo ? videoPreviewRef === ref && videoPreviewLoading : !src && !error,
+      error,
+      readForDownload: canReadNativeMedia ? sentAttachmentReader(
+        readAttachment, sessionId, { rowId, entityId, index: persistedAttachmentIndex }, attachment,
+      ) : undefined,
     };
   });
   const selectPreviewItem = (galleryIndex: number) => {
@@ -876,7 +874,6 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
       filename: attachment.fileName,
       mimeType: attachment.mime,
     }));
-    const canDownload = isNativeFile && !previewText && Boolean(platform?.saveFile);
     const isEditingAttachment = attachmentKind === "all";
     const isThumbnail = attachmentKind === "media" || (isEditingAttachment && isMedia);
     const fileDisplayDescriptor = resolveFileDisplayDescriptor(attachment.fileName);
@@ -885,8 +882,8 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
     const previewItemIndex = previewEntries.findIndex((entry) => entry.index === index);
     // 图片与视频共用当前消息的媒体 gallery；video 首次成为 active item 时再读取。
     const canOpen =
-      ((previewText || canDownload) && Boolean(sessionId && readAttachment)) ||
-      (isImage && !isUnavailable && previewItemIndex >= 0) ||
+      ((previewText || isNativeFile) && Boolean(sessionId && readAttachment)) ||
+      (isImage && (!isUnavailable || canReadNativeMedia) && previewItemIndex >= 0) ||
       (isVideo && Boolean(sessionId && readAttachment)) ||
       (isPdf && Boolean(sessionId && (readAttachment || readAttachmentRange)));
     return (
@@ -920,8 +917,8 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
         onOpen={
           canOpen
             ? () =>
-                previewText || canDownload
-                  ? void openFileAttachment(attachment, attachmentIndices?.[index] ?? index, previewText)
+                previewText || isNativeFile
+                  ? openFileAttachment(attachment, attachmentIndices?.[index] ?? index, previewText)
                   : isPdf
                     ? void openPdfPreview(attachment, attachmentIndices?.[index] ?? index)
                     : selectPreviewItem(previewItemIndex)
@@ -931,8 +928,8 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
           canOpen
             ? previewText
               ? intl.formatMessage({ id: "chat.attachments.preview.openText" })
-              : canDownload
-                ? intl.formatMessage({ id: "chat.attachments.preview.downloadFile" })
+              : isNativeFile
+                ? intl.formatMessage({ id: "chat.attachments.preview.openFile" })
                 : isVideo
                 ? previewVideoOpenLabel
                 : isPdf
@@ -1020,15 +1017,7 @@ const UserInputAttachmentList = memo(function UserInputAttachmentList({
           {items}
         </Attachments>
       )}
-      <ChatMediaAttachmentPreviewDialog
-        attachment={filePreview}
-        open={filePreview !== null}
-        onOpenChange={(open) => {
-          if (!open) closeFilePreview();
-        }}
-        loading={fileLoading}
-        error={fileError}
-      />
+      {filePreview ? <ChatFilePreviewDialog source={filePreview} onClose={() => setFilePreview(null)} /> : null}
       <ImagePreviewDialog
         initialIndex={previewIndex}
         items={previewItems}

@@ -2,6 +2,7 @@
 
 import { ArrowLeftIcon, ArrowRightIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ChatAttachmentDownload } from "@/ChatMediaAttachmentPreviewDialog.js";
 import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
 import { Dialog, DialogClose, DialogContent, DialogTitle } from "@/components/ui/dialog.js";
@@ -45,9 +46,12 @@ export function ImagePreviewDialog({
   const [activeIndex, setActiveIndex] = useState(initialIndex);
   const [isDownloading, setIsDownloading] = useState(false);
   const [videoState, setVideoState] = useState<"loading" | "ready" | "unsupported">("loading");
+  const [failedImageSrc, setFailedImageSrc] = useState<string>();
   const previewVideoRef = useRef<HTMLVideoElement>(null);
+  const imageDownloadRef = useRef<AbortController | null>(null);
   const activeItem = items[activeIndex];
   const activeItemIsVideo = activeItem?.mediaType?.startsWith("video/") === true;
+  const imageDecodeFailed = activeItem?.src !== undefined && activeItem.src === failedImageSrc;
   const hasMultiple = items.length > 1;
 
   const guardRef = useRef<((proceed: () => void) => void) | null>(null);
@@ -75,6 +79,12 @@ export function ImagePreviewDialog({
 
   useEffect(() => {
     setVideoState("loading");
+    setFailedImageSrc(undefined);
+    setIsDownloading(false);
+    return () => {
+      imageDownloadRef.current?.abort();
+      imageDownloadRef.current = null;
+    };
   }, [activeIndex, activeItem?.src, open]);
 
   useEffect(() => {
@@ -102,10 +112,13 @@ export function ImagePreviewDialog({
   }, [activeIndex, items.length, open]);
 
   const downloadActiveImage = async (): Promise<string | null> => {
-    if (!activeItem?.src || activeItemIsVideo || isDownloading) return null;
+    if (!activeItem?.src || activeItemIsVideo || imageDownloadRef.current) return null;
+    const controller = new AbortController();
+    imageDownloadRef.current = controller;
     setIsDownloading(true);
     try {
-      const result = await downloadImagePreview(activeItem, platform?.saveFile);
+      const result = await downloadImagePreview(activeItem, platform?.saveFile, controller.signal);
+      if (controller.signal.aborted) return null;
       if (result.kind === "saved") {
         toast(intl.formatMessage({ id: "markdownImage.downloadSucceeded" }));
       } else if (result.kind === "started") {
@@ -113,6 +126,7 @@ export function ImagePreviewDialog({
       }
       return result.kind === "saved" ? result.path : null;
     } catch (error) {
+      if (controller.signal.aborted) return null;
       logger.warn("[ImagePreviewDialog] 图片下载失败", {
         // 签名 URL 的 userinfo/query/fragment 不参与排障，禁止写入持久化日志。
         src: sanitizeImageSourceForLog(activeItem.src),
@@ -121,7 +135,10 @@ export function ImagePreviewDialog({
       toast(intl.formatMessage({ id: "markdownImage.downloadFailed" }));
       return null;
     } finally {
-      setIsDownloading(false);
+      if (imageDownloadRef.current === controller) {
+        imageDownloadRef.current = null;
+        setIsDownloading(false);
+      }
     }
   };
 
@@ -149,6 +166,9 @@ export function ImagePreviewDialog({
           {activeItem?.alt || intl.formatMessage({ id: "chat.attachments.preview.title" })}
         </DialogTitle>
         <div className="pointer-events-auto absolute right-4 top-4 z-20 flex items-center gap-2 [app-region:no-drag] platform-mac-desktop:top-12 platform-linux-desktop:right-6 platform-linux-desktop:top-4 platform-windows-desktop:right-6 platform-windows-desktop:top-[calc(env(titlebar-area-height,48px)_+_0.5rem)]">
+          {activeItem?.readForDownload && (activeItemIsVideo || !activeItem.src || imageDecodeFailed) ? (
+            <ChatAttachmentDownload key={activeIndex} filename={activeItem.filename || activeItem.alt} read={activeItem.readForDownload} />
+          ) : null}
           <DialogClose asChild>
             <Button
               type="button"
@@ -240,12 +260,14 @@ export function ImagePreviewDialog({
                 </p>
               ) : null}
             </div>
-          ) : activeItem.src && open ? (
+          ) : activeItem.src && open && !imageDecodeFailed ? (
             <ImagePreviewSurface
               key={`${activeIndex}:${activeItem.src}`}
               src={activeItem.src}
               alt={activeItem.alt}
               filename={activeItem.filename}
+              // 图片传输成功后仍可能解码失败。此时保留附件本身的下载入口。
+              onImageError={activeItem.readForDownload ? () => setFailedImageSrc(activeItem.src) : undefined}
               onDownload={downloadActiveImage}
               downloading={isDownloading}
               imageTestId={imageTestId}
@@ -253,9 +275,9 @@ export function ImagePreviewDialog({
               onNavigationGuardChange={registerGuard}
               onSaved={() => onOpenChange(false)}
             />
-          ) : activeItem.error ? (
+          ) : activeItem.error || imageDecodeFailed ? (
             <p className="text-center text-ui-base text-destructive" role="alert">
-              {intl.formatMessage({ id: "chat.attachments.preview.unavailable" })}
+              {intl.formatMessage({ id: imageDecodeFailed ? "chat.attachments.preview.fileUnsupported" : "chat.attachments.preview.unavailable" })}
             </p>
           ) : activeItem.loading ? (
             <p className="text-ui-base text-foreground-subtle" role="status">

@@ -7,6 +7,7 @@ export interface ImagePreviewSurfaceProps {
   alt: string;
   filename?: string;
   imageTestId?: string;
+  onImageError?: () => void;
   onDownload: () => Promise<string | null>;
   downloading: boolean;
   onSaved: () => void;
