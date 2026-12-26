@@ -7,7 +7,7 @@ import {
 import { z } from "zod";
 import type { Gateway, Message } from "./gateway.js";
 import { buildNativeTurnInput } from "./nativeTurnInput.js";
-import { nativeTurnIsCompacting, nativeMode, nativeSandboxPolicy, rec, str } from "./threadProjection.js";
+import { nativeTurnIsCompacting, nativeApprovalSettings, nativeSandboxPolicy, rec, str } from "./threadProjection.js";
 
 const nativeDeliveryValue = z.enum(["startNow", "guide", "queue"]);
 const receipt = z.object({
@@ -200,7 +200,7 @@ export async function submitNativeInput(
       clientUserMessageId: commandId,
       model,
       effort,
-      ...(p.mode ? { approvalPolicy: nativeMode(p.mode).approvalPolicy } : {}),
+      ...(p.mode ? nativeApprovalSettings(p.mode) : {}),
       ...(sandboxPolicy ? { sandboxPolicy } : {}),
       ...(typeof p.planEnabled === "boolean" && modeModel
         ? {

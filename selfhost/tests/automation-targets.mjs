@@ -36,10 +36,12 @@ globalThis.qaDb = db;
 globalThis.qaHost = () => host;
 globalThis.qaBroker = {
   startThread: async (h, p) => {
+    assert.equal(p.approvalsReviewer, "user");
     calls.push([h.sshHost, p.cwd]);
     return { thread: { id: "qa-thread" } };
   },
   startTurn: async (h, id, p) => {
+    assert.equal(p.approvalsReviewer, "user");
     calls.push([h.sshHost, p.cwd]);
     return { turn: { id: "qa-turn" } };
   },

@@ -24,6 +24,8 @@ python3 selfhost/upstreams.py record codex-gateway
 python3 selfhost/upstreams.py status
 ```
 
+Gateway 的补丁位于 `selfhost/gateway/patches/`。按源文件归入协议、Codex、主机、HTTP、持久化、实时连接或运行时，均以锁定的原文为基准。一个上游文件只允许由一份补丁修改。`materialize.py` 核对摘要后一次应用，再安装自托管专有文件。升级后运行 `python3 -m unittest discover -s selfhost/tests`，检查源码归档与 Git 构建一致。版本锁参与桌宠资源指纹，随升级在 Mac 重新打包。
+
 生产镜像和源码归档应附相同的版本锁。Web 外观变更优先在 ZCode 的现有展示组件内合并。模型、账号、SSH 和 Thread 差异收口在自托管服务接口。上游升级时复查 [功能清单](FEATURE-AUDIT.zh.md)，新出现的商业或云端入口需要明确决定是否进入自托管构建。
 
 聊天状态栏随锁定的 ZCode Web 主线。v4 将早期右上浮栏移到了输入框上方，见 [ZCode 状态栏规格](https://github.com/zai-org/ZCode/blob/v4.0.0/docs/ui/chat-summary-panel.md)。

@@ -1,0 +1,226 @@
+diff --git a/server/utils/gateway/agent/provider-adapter.ts b/server/utils/gateway/agent/provider-adapter.ts
+index cca7d49..3dc5482 100644
+--- a/server/utils/gateway/agent/provider-adapter.ts
++++ b/server/utils/gateway/agent/provider-adapter.ts
+@@ -46,8 +46,8 @@ export interface AgentRpcClient {
+     parse: (value: unknown) => T,
+   ): Promise<T>;
+   notify(method: string, params: unknown): void;
+-  respond(id: string | number, result: unknown): void;
+-  respondError(id: string | number, code: number, message: string, data?: unknown): void;
++  respond(id: string | number, result: unknown): boolean;
++  respondError(id: string | number, code: number, message: string, data?: unknown): boolean;
+   close(): void;
+ }
+ 
+diff --git a/server/utils/gateway/agent/providers/codex/codex-event-mapper.ts b/server/utils/gateway/agent/providers/codex/codex-event-mapper.ts
+index 8fb99bf..171f39f 100644
+--- a/server/utils/gateway/agent/providers/codex/codex-event-mapper.ts
++++ b/server/utils/gateway/agent/providers/codex/codex-event-mapper.ts
+@@ -105,50 +105,6 @@ export function mapCodexNotification(notification: CodexNotification): MapperRes
+     return { event: { type: "timeline.item.upsert", item }, emittedAt: emittedAtMs };
+   }
+ 
+-  // ── Approval items ────────────────────────────────────────────
+-  if (method === "item/commandExecution/requestApproval") {
+-    const requestId = typeof id === "string" || typeof id === "number" ? id : undefined;
+-    if (requestId === undefined || idParam(p.itemId) === null || idParam(p.turnId) === null)
+-      return null;
+-    return {
+-      event: {
+-        type: "timeline.item.upsert",
+-        item: {
+-          type: "commandExecution",
+-          id: idParam(p.itemId),
+-          turnId: idParam(p.turnId),
+-          status: "waitingForApproval",
+-          startedAtMs: numericParam(p.startedAtMs),
+-          command: stringFromUnknown(p.command),
+-          cwd: stringFromUnknown(p.cwd),
+-          pendingApproval: { requestId, method, params: p },
+-        },
+-      },
+-      emittedAt: emittedAtMs,
+-      requestId,
+-    };
+-  }
+-
+-  if (method === "item/fileChange/requestApproval") {
+-    const requestId = typeof id === "string" || typeof id === "number" ? id : undefined;
+-    if (requestId === undefined || idParam(p.itemId) === null || idParam(p.turnId) === null)
+-      return null;
+-    return {
+-      event: {
+-        type: "timeline.item.upsert",
+-        item: {
+-          type: "fileChange",
+-          id: idParam(p.itemId),
+-          turnId: idParam(p.turnId),
+-          status: "waitingForApproval",
+-          pendingApproval: { requestId, method, params: p },
+-        },
+-      },
+-      emittedAt: emittedAtMs,
+-      requestId,
+-    };
+-  }
+-
+   if (method === "item/fileChange/patchUpdated") {
+     if (idParam(p.itemId) === null || idParam(p.turnId) === null || !Array.isArray(p.changes))
+       return null;
+@@ -167,16 +123,20 @@ export function mapCodexNotification(notification: CodexNotification): MapperRes
+     };
+   }
+ 
+-  // ── Pending server requests (7 methods) ───────────────────────
+-  if (isPendingServerRequestMethod(method)) {
++  // ── Pending server requests ───────────────────────────────────
++  if (
++    isPendingServerRequestMethod(method) ||
++    method === "item/commandExecution/requestApproval" ||
++    method === "item/fileChange/requestApproval"
++  ) {
+     if (method === "currentTime/read") return null;
+     const requestId = typeof id === "string" || typeof id === "number" ? id : undefined;
+     if (requestId === undefined) return null;
+-    const stableItemId = idParam(p.itemId) ?? requestId;
++    // 同一工具条目可能对应多个审批回调。原 JSON-RPC ID 才是当前待答请求的身份。
+     const item: Record<string, unknown> = {
+       type: itemTypeForServerRequest(method),
+-      id: `server-request-${String(stableItemId)}`,
+-      turnId: idParam(p.turnId) ?? `server-request-turn-${String(stableItemId)}`,
++      id: `server-request-${typeof requestId}-${requestId}`,
++      turnId: idParam(p.turnId),
+       status: "waitingForClient",
+       requestId,
+       method,
+@@ -449,6 +409,7 @@ const ambientCodexNotifications = new Set([
+   "remoteControl/status/changed",
+   "fs/changed",
+   "thread/compacted",
++  "thread/queue/changed",
+   "model/rerouted",
+   "model/verification",
+   "modelProvider/authRecoveryStarted",
+diff --git a/server/utils/gateway/agent/providers/codex/codex-project-defaults.ts b/server/utils/gateway/agent/providers/codex/codex-project-defaults.ts
+index 5eb7b52..2c86699 100644
+--- a/server/utils/gateway/agent/providers/codex/codex-project-defaults.ts
++++ b/server/utils/gateway/agent/providers/codex/codex-project-defaults.ts
+@@ -7,6 +7,7 @@ const configReadResponseSchema = z
+     config: z
+       .object({
+         model: z.string().nullable(),
++        model_provider: z.string().nullish(),
+         model_reasoning_effort: z.string().nullable(),
+       })
+       .loose(),
+@@ -25,6 +26,7 @@ export async function readCodexProjectDefaults(
+   return {
+     provider: "codex",
+     model: response.config.model,
++    modelProvider: response.config.model_provider ?? undefined,
+     effort: response.config.model_reasoning_effort,
+   };
+ }
+diff --git a/server/utils/gateway/project-files/project-file-references.ts b/server/utils/gateway/project-files/project-file-references.ts
+index 133df03..f4b8de6 100644
+--- a/server/utils/gateway/project-files/project-file-references.ts
++++ b/server/utils/gateway/project-files/project-file-references.ts
+@@ -6,7 +6,7 @@ import { sshConnections } from "../infra/host-services";
+ 
+ export const MAX_FILE_REFERENCES = 10;
+ 
+-export async function validateProjectFileReferences(
++async function validateProjectFileReferences(
+   host: HostRecord,
+   threadId: string,
+   references: FileReference[],
+@@ -97,9 +97,14 @@ function stat(sftp: SFTPWrapper, path: string) {
+   });
+ }
+ 
+-export function fileReferencesAdditionalContext(
+-  references: FileReference[],
+-): Record<string, { value: string; kind: "untrusted" | "application" }> {
++export async function projectFileContext(
++  host: HostRecord,
++  threadId: string,
++  input?: FileReference[],
++): Promise<Record<string, { value: string; kind: "untrusted" | "application" }> | undefined> {
++  // 新版 Codex 将 {} 解释为清空其他客户端的上下文。只有明确发送空引用列表才清空。
++  if (input === undefined) return undefined;
++  const references = await validateProjectFileReferences(host, threadId, input);
+   if (references.length === 0) return {};
+   return {
+     "gateway:file-references": {
+diff --git a/server/utils/gateway/protocol/gateway-thread.ts b/server/utils/gateway/protocol/gateway-thread.ts
+index f7580ee..a5f9007 100644
+--- a/server/utils/gateway/protocol/gateway-thread.ts
++++ b/server/utils/gateway/protocol/gateway-thread.ts
+@@ -14,6 +14,6 @@ export function gatewayThreadFromAppServer(hostId: number, thread: AppServerThre
+     ...thread,
+     hostId,
+     pinned: pinned !== undefined,
+-    title: pinned?.title ?? thread.name,
++    title: thread.name ?? pinned?.title ?? null,
+   };
+ }
+diff --git a/server/utils/gateway/protocol/thread-payload.ts b/server/utils/gateway/protocol/thread-payload.ts
+index 8f8f2c5..05c3465 100644
+--- a/server/utils/gateway/protocol/thread-payload.ts
++++ b/server/utils/gateway/protocol/thread-payload.ts
+@@ -21,38 +21,16 @@ import {
+ import { recordFromUnknown } from "~~/shared/utils/records";
+ import type { TurnStartInput } from "../runtime/types";
+ 
+-export function buildUserInput(input: { text: string; images?: TurnStartInput["images"] }) {
+-  const userInput: Array<Record<string, unknown>> = [];
+-  if (input.text.trim() !== "") {
+-    userInput.push({ type: "text", text: input.text, text_elements: [] });
+-  }
+-  for (const image of input.images ?? []) {
+-    if (image.url !== null && image.url !== undefined && image.url !== "") {
+-      userInput.push({
+-        type: "image",
+-        url: image.url,
+-        detail: image.detail,
+-      });
+-    } else if (image.path !== null && image.path !== undefined && image.path !== "") {
+-      userInput.push({
+-        type: "localImage",
+-        path: image.path,
+-        detail: image.detail,
+-      });
+-    }
+-  }
+-  return userInput;
+-}
+-
+ export function buildTurnStartParams(
+   threadId: string,
+   clientUserMessageId: string,
+   input: TurnStartInput,
++  content: Record<string, unknown>[],
+ ) {
+   return {
+     threadId,
+     clientUserMessageId,
+-    input: buildUserInput(input),
++    input: content,
+     cwd: input.cwd === "" || input.cwd === undefined ? null : input.cwd,
+     model: input.model === "" || input.model === undefined ? null : input.model,
+     effort: input.effort === "" || input.effort === undefined ? null : input.effort,
+@@ -61,10 +39,12 @@ export function buildTurnStartParams(
+     // Explicit "none" remains valid; steer does not start a turn or change its settings.
+     summary: input.summary ?? DEFAULT_REASONING_SUMMARY,
+     approvalPolicy: input.approvalPolicy ?? null,
++    ...(input.approvalsReviewer ? { approvalsReviewer: input.approvalsReviewer } : {}),
++    ...(input.sandboxPolicy ? { sandboxPolicy: input.sandboxPolicy } : {}),
+     collaborationMode:
+       input.collaborationMode !== null && input.collaborationMode !== undefined
+         ? buildAppServerCollaborationMode(input.collaborationMode)
+         : null,
+-    additionalContext: input.additionalContext ?? {},
++    ...(input.additionalContext !== undefined ? { additionalContext: input.additionalContext } : {}),
+   };
+ }

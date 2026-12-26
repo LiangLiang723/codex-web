@@ -7,6 +7,7 @@ import { remoteHosts } from "./gateway/state/remote-hosts";
 import { runtimeConfigStore } from "./gateway/state/runtime-config";
 import { threadMetadataStore } from "./gateway/state/thread-metadata";
 import { threadSnapshotStore } from "./gateway/state/thread-snapshots";
+import { threadTimelinePageStore } from "./gateway/state/thread-timeline-pages";
 import { clearDeletedThreadUnread } from "./selfhost-thread-organization";
 
 function discardAccountThread(hostId: number, threadId: string) {
@@ -33,9 +34,11 @@ function discardAccountThread(hostId: number, threadId: string) {
 
 export function discardSelfhostThread(hostId: number, threadId: string) {
   if (currentGatewayUserId() === null) return;
-  threadSnapshotStore.delete(hostId, threadId);
-  gatewayEventStore.delete(hostId, threadId);
   const remoteKey = remoteHosts.key(hostId);
-  if (remoteKey === null) discardAccountThread(hostId, threadId);
-  else remoteHosts.forEachAlias(remoteKey, (aliasId) => discardAccountThread(aliasId, threadId));
+  if (remoteKey === null) return discardAccountThread(hostId, threadId);
+  // 原生删除后旧游标仍可命中分页缓存。三类缓存共用已验证的远端身份，不能仅按会话 ID 清理。
+  threadSnapshotStore.deleteThread(remoteKey, threadId);
+  threadTimelinePageStore.deleteThread(remoteKey, threadId);
+  gatewayEventStore.deleteThread(remoteKey, threadId);
+  remoteHosts.forEachAlias(remoteKey, (aliasId) => discardAccountThread(aliasId, threadId));
 }

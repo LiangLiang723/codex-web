@@ -1,0 +1,1706 @@
+diff --git a/server/utils/gateway/runtime/accepted-user-message.ts b/server/utils/gateway/runtime/accepted-user-message.ts
+index f514f59..62b55d4 100644
+--- a/server/utils/gateway/runtime/accepted-user-message.ts
++++ b/server/utils/gateway/runtime/accepted-user-message.ts
+@@ -9,8 +9,10 @@ export function recordAcceptedUserMessage(input: {
+   turnId: string;
+   clientUserMessageId: string;
+   content: Record<string, unknown>[];
++  startsTurn?: boolean;
+ }) {
+-  if (acceptedUserMessageAlreadyRecorded(input)) return;
++  const recorded = recordedUserMessage(input);
++  if (recorded && (!input.startsTurn || recorded.startsTurn === true)) return;
+ 
+   // App Server persists accepted turn/start and turn/steer input before it necessarily emits the
+   // matching user-message lifecycle item. The submitting browser has an optimistic row, but every
+@@ -23,32 +25,32 @@ export function recordAcceptedUserMessage(input: {
+     type: "timeline.item.upsert",
+     item: {
+       type: "userMessage",
+-      id: input.clientUserMessageId,
++      id: recorded?.id ?? input.clientUserMessageId,
+       clientId: input.clientUserMessageId,
+       turnId: input.turnId,
+-      content: input.content,
++      // 首条输入的回执可能排在答复之后。用接纳类型补齐次序事实，已到达的原生正文保持原样。
++      ...(input.startsTurn ? { startsTurn: true } : {}),
++      content: recorded?.content ?? input.content,
+     },
+   });
+ }
+ 
+-function acceptedUserMessageAlreadyRecorded(input: {
++function recordedUserMessage(input: {
+   hostId: number;
+   threadId: string;
+   clientUserMessageId: string;
+ }) {
+   const snapshot = threadSnapshotStore.get(input.hostId, input.threadId);
+-  if (
+-    snapshot?.history.thread.turns.some((turn) =>
+-      turn.items?.some((item) => item.clientId === input.clientUserMessageId),
+-    ) === true
+-  ) {
+-    return true;
++  for (const turn of snapshot?.history.thread.turns ?? []) {
++    const item = turn.items?.find((item) => item.clientId === input.clientUserMessageId);
++    if (item) return item;
+   }
+ 
+-  // Notifications can win the RPC-response race before a snapshot exists. Check the bounded event
+-  // replay buffer as well so a late command acknowledgement never overwrites the provider item.
+-  return gatewayEventStore.list(input.hostId, input.threadId, 0, 500).some((event) => {
+-    if (event.event.type !== "timeline.item.upsert") return false;
+-    return recordFromUnknown(event.event.item)?.clientId === input.clientUserMessageId;
+-  });
++  // 原生通知也可能先于 RPC 回执，按同一个客户端消息 ID 更新原生条目。
++  for (const event of gatewayEventStore.list(input.hostId, input.threadId, 0, 500).toReversed()) {
++    if (event.event.type !== "timeline.item.upsert") continue;
++    const item = recordFromUnknown(event.event.item);
++    if (item?.clientId === input.clientUserMessageId) return item;
++  }
++  return undefined;
+ }
+diff --git a/server/utils/gateway/runtime/active-main-thread-monitor.ts b/server/utils/gateway/runtime/active-main-thread-monitor.ts
+index f4a6455..763b183 100644
+--- a/server/utils/gateway/runtime/active-main-thread-monitor.ts
++++ b/server/utils/gateway/runtime/active-main-thread-monitor.ts
+@@ -10,6 +10,8 @@ import {
+ } from "~~/shared/runtime/app-server";
+ import { recordFromUnknown } from "~~/shared/utils/records";
+ import { threadIdFromNotification } from "../protocol/thread-payload";
++import { discardSelfhostThread } from "../../selfhost-thread-deletion";
++import { catalogEvents } from "../config/pinned-thread-events";
+ import { currentGatewayUserId } from "../state/memory";
+ import type { AgentRpcClient } from "../agent/provider-adapter";
+ import { runtimeLog } from "./runtime-log";
+@@ -84,9 +86,20 @@ class ActiveMainThreadMonitor {
+     const threadId = threadIdFromNotification(message);
+     if (threadId === null) return;
+ 
++    if (method === "thread/deleted") {
++      discardSelfhostThread(context.host.id, threadId);
++      return;
++    }
++
+     if (method === "thread/started") {
+       const thread = startedThread(message);
+-      if (thread !== null) threadMetadataStore.record(context.host.id, thread);
++      if (thread !== null) {
++        const fresh = threadMetadataStore.get(context.host.id, thread.id) === null;
++        threadMetadataStore.record(context.host.id, thread);
++        const userId = currentGatewayUserId();
++        if (fresh && userId !== null && !isAppServerSubAgentThread(thread))
++          catalogEvents.publish(userId);
++      }
+       // `thread/started` also announces newly-created idle threads. Resuming every announcement
+       // would materialize conversations that no Gateway browser is using. Status broadcasts cover
+       // later turns, so only an already-active main thread is eligible for monitor ownership here.
+@@ -95,6 +108,14 @@ class ActiveMainThreadMonitor {
+       return;
+     }
+ 
++    if (
++      method === "thread/name/updated" ||
++      method === "thread/archived" ||
++      method === "thread/unarchived"
++    ) {
++      const userId = currentGatewayUserId();
++      if (userId !== null) catalogEvents.publish(userId);
++    }
+     if (method === "thread/status/changed") {
+       const params = recordFromUnknown(recordFromUnknown(message)?.params);
+       if (runtimeStatusFromAppThreadStatus(params?.status) === "running") {
+diff --git a/server/utils/gateway/runtime/active-writer-conflict.ts b/server/utils/gateway/runtime/active-writer-conflict.ts
+index 1b16ddc..0526922 100644
+--- a/server/utils/gateway/runtime/active-writer-conflict.ts
++++ b/server/utils/gateway/runtime/active-writer-conflict.ts
+@@ -1,11 +1,17 @@
++import type { ThreadReadOnlyReason } from "~~/shared/types";
++import { recordFromUnknown } from "~~/shared/utils/records";
+ import { CodexRpcError } from "../http/errors";
+ 
+ const activeWriterMessage = /^thread [0-9a-f-]+ already has an active writer$/i;
+ 
+-export function isActiveWriterConflict(error: unknown): error is CodexRpcError {
+-  return (
+-    error instanceof CodexRpcError &&
+-    error.rpcCode === -32600 &&
+-    activeWriterMessage.test(error.message)
+-  );
++export function threadReadOnlyReason(error: unknown): ThreadReadOnlyReason | undefined {
++  if (!(error instanceof CodexRpcError) || error.rpcCode !== -32600) return undefined;
++  if (recordFromUnknown(error.rpcData)?.type === "modelProviderMismatch") {
++    return "modelProviderMismatch";
++  }
++  if (
++    error.rpcMethod === "thread/resume" &&
++    error.message.startsWith("cannot resume an unloaded multi-agent v2 sub-agent through its parent;")
++  ) return "subagent";
++  return activeWriterMessage.test(error.message) ? "activeWriter" : undefined;
+ }
+diff --git a/server/utils/gateway/runtime/broker.ts b/server/utils/gateway/runtime/broker.ts
+index c791835..b17d7d5 100644
+--- a/server/utils/gateway/runtime/broker.ts
++++ b/server/utils/gateway/runtime/broker.ts
+@@ -16,8 +16,9 @@ import { ThreadHistoryReader } from "./thread-history-reader";
+ import { McpRuntimeService } from "./mcp-runtime";
+ import { AppServerFileService } from "./app-server-files";
+ import { providerAdapterFor } from "../agent/provider-registry";
+-import { remoteHosts } from "../state/remote-hosts";
+ import { ThreadAttachmentService } from "./thread-attachments";
++import type { AgentRpcClient } from "../agent/provider-adapter";
++import { recordFromUnknown } from "~~/shared/utils/records";
+ 
+ class ThreadBroker {
+   private readonly registry = new ControllerRegistry();
+@@ -31,6 +32,11 @@ class ThreadBroker {
+   private readonly files = new AppServerFileService(this.registry);
+   private readonly attachments = new ThreadAttachmentService(this.registry);
+ 
++  async selfhostCapability(host: HostRecord, method: string, params: Record<string, unknown>) {
++    const client = await this.registry.getHostClient(host);
++    return client.request(method, params);
++  }
++
+   async openThread(
+     host: HostRecord,
+     threadId: string,
+@@ -45,6 +51,7 @@ class ThreadBroker {
+     host: HostRecord,
+     params: Record<string, unknown>,
+     providerId: AgentProviderId = "codex",
++    onNativeStarted?: (threadId: string) => void,
+   ) {
+     const client = await this.registry.getHostClient(host, providerId);
+     // Paginated history is the current App Server storage model that can hydrate indexed Turn
+@@ -57,6 +64,9 @@ class ThreadBroker {
+       // It exposes exact per-response usage metadata without changing persisted rollout history.
+       experimentalRawEvents: true,
+     });
++    // 先记录原生身份，再解析衍生快照或保留订阅。任一步失败均沿原 Thread 恢复。
++    const nativeId = recordFromUnknown(recordFromUnknown(result)?.thread)?.id;
++    if (typeof nativeId === "string" && nativeId) onNativeStarted?.(nativeId);
+     const started = this.openService.startedThreadResult(host, result);
+     await this.registry.retainStartedThreadSubscription(host, started.threadId, providerId);
+     return started.result;
+@@ -70,10 +80,6 @@ class ThreadBroker {
+     return this.turnCommands.steerTurn(host, threadId, input);
+   }
+ 
+-  async compactThread(host: HostRecord, threadId: string) {
+-    return this.turnCommands.compactThread(host, threadId);
+-  }
+-
+   async interruptTurn(host: HostRecord, threadId: string, turnId: string) {
+     return this.turnCommands.interruptTurn(host, threadId, turnId);
+   }
+@@ -144,15 +150,6 @@ class ThreadBroker {
+     return this.settings.renameThread(host, threadId, name);
+   }
+ 
+-  async removeThread(host: HostRecord, threadId: string, mode: "archive" | "delete") {
+-    const client = await this.registry.getHostClient(host);
+-    const remoteKey = remoteHosts.key(host.id);
+-    await client.request(mode === "archive" ? "thread/archive" : "thread/delete", { threadId });
+-    if (remoteKey === null) this.registry.close(host.id, threadId);
+-    else remoteHosts.forEachAlias(remoteKey, (hostId) => this.registry.close(hostId, threadId));
+-    return remoteKey;
+-  }
+-
+   async listThreadTimelinePage(
+     host: HostRecord,
+     threadId: string,
+@@ -192,6 +189,14 @@ class ThreadBroker {
+     return this.attachments.remove(host, input);
+   }
+ 
++  async withNativeThreadWriter<T>(
++    host: HostRecord, threadId: string, operate: (client: AgentRpcClient) => Promise<T>,
++  ) {
++    return this.registry.withScopedSubscription(host, threadId, (controller) =>
++      controller.enqueue(() => operate(controller.client)),
++    );
++  }
++
+   async getHostClient(host: HostRecord) {
+     return this.registry.getHostClient(host);
+   }
+diff --git a/server/utils/gateway/runtime/host-resource-lifecycle.ts b/server/utils/gateway/runtime/host-resource-lifecycle.ts
+index 8c1232e..35145ac 100644
+--- a/server/utils/gateway/runtime/host-resource-lifecycle.ts
++++ b/server/utils/gateway/runtime/host-resource-lifecycle.ts
+@@ -1,3 +1,4 @@
++import { remoteHostIdentity } from "~~/shared/utils/workspace";
+ import { browserPreviewManager } from "../browser-preview/browser-preview-manager";
+ import { subAgentThreadStore } from "../state/sub-agent-threads";
+ import { threadMetadataStore } from "../state/thread-metadata";
+@@ -19,7 +20,7 @@ export const hostResourceLifecycle = {
+     // A collector owns its transport configuration, including proxy/authentication. A credential
+     // edit must retire it even when the machine/account identity remains unchanged.
+     hostMetricsManager.removeHost(userId, previous.id);
+-    if (remoteIdentityFingerprint(previous) !== remoteIdentityFingerprint(next)) {
++    if (remoteHostIdentity(previous) !== remoteHostIdentity(next)) {
+       threadProjectDiscovery.invalidateHost(userId, previous.id);
+       clearThreadRuntime(userId, previous.id);
+       tmuxMonitorService.removeHost(userId, previous.id);
+@@ -53,13 +54,3 @@ function clearThreadRuntime(userId: number, hostId: number) {
+   // Remote transcripts/replay/pages have their own idle lifetime. Removing one user's Host
+   // releases only its connection lease; it must not erase the other users' shared conversation.
+ }
+-
+-// Credentials and proxies can rotate without changing the remote tmux server.
+-// These fields identify a different machine/user namespace and invalidate pane identities.
+-function remoteIdentityFingerprint(host: StoredHostRecord) {
+-  return JSON.stringify({
+-    sshHost: host.sshHost,
+-    username: host.username,
+-    port: host.port,
+-  });
+-}
+diff --git a/server/utils/gateway/runtime/host-rpc-session.ts b/server/utils/gateway/runtime/host-rpc-session.ts
+index cdf9a17..ccd5456 100644
+--- a/server/utils/gateway/runtime/host-rpc-session.ts
++++ b/server/utils/gateway/runtime/host-rpc-session.ts
+@@ -1,5 +1,5 @@
+ import type { HostRecord, RpcEnvelope } from "~~/shared/types";
+-import { bindGatewayUser } from "../state/memory";
++import { bindGatewayUser, currentGatewayUserId } from "../state/memory";
+ import type { HostControllerLookup, HostControllersLookup } from "./types";
+ import { threadIdFromNotification } from "../protocol/thread-payload";
+ import { threadRuntimeEvents } from "./thread-runtime-events";
+@@ -10,6 +10,7 @@ import { mcpEventSubscriptions } from "./mcp-event-subscriptions";
+ import { stringFromUnknown, recordFromUnknown } from "~~/shared/utils/records";
+ import type { AgentRpcClient, ProviderAdapter } from "../agent/provider-adapter";
+ import { threadSectionEvents } from "./thread-section-events";
++import { isTemporaryTitleNotification } from "../../selfhost-thread-title";
+ 
+ export class HostRpcSession {
+   readonly client: AgentRpcClient;
+@@ -45,6 +46,8 @@ export class HostRpcSession {
+       "close",
+       bindGatewayUser(() => {
+         this.connected = false;
++        const user = currentGatewayUserId();
++        if (user !== null) pendingServerRequests.deleteHost(user, this.host.id);
+         this.onClose?.();
+       }),
+     );
+@@ -74,6 +77,7 @@ export class HostRpcSession {
+   }
+ 
+   private routeNotification(message: RpcEnvelope) {
++    if (isTemporaryTitleNotification(this.client, message)) return;
+     if (message.method === "thread/section/changed") {
+       const params = recordFromUnknown(message.params);
+       const threadId = stringFromUnknown(params?.threadId);
+diff --git a/server/utils/gateway/runtime/host-runtime-connection.ts b/server/utils/gateway/runtime/host-runtime-connection.ts
+index 97f75ea..540c5e5 100644
+--- a/server/utils/gateway/runtime/host-runtime-connection.ts
++++ b/server/utils/gateway/runtime/host-runtime-connection.ts
+@@ -26,6 +26,7 @@ export async function connectHostRuntime(slot: HostRuntimeSlot, isCurrent: () =>
+     });
+     const client = await threadBroker.getHostClient(slot.host);
+     if (!isCurrent()) return;
++    slot.connected = true;
+     // Browser WebSockets outlive an app-server transport reconnect. Their local event listeners
+     // retain lease counts in the registry, so rebuild those upstream controllers before restoring
+     // background-only monitoring; otherwise an idle selected thread silently stops receiving.
+diff --git a/server/utils/gateway/runtime/host-runtime-fingerprint.ts b/server/utils/gateway/runtime/host-runtime-fingerprint.ts
+index 285b19a..5a1451f 100644
+--- a/server/utils/gateway/runtime/host-runtime-fingerprint.ts
++++ b/server/utils/gateway/runtime/host-runtime-fingerprint.ts
+@@ -6,6 +6,9 @@ export function hostRuntimeFingerprint(host: HostRecord) {
+     username: host.username,
+     port: host.port,
+     authMode: host.authMode,
++    hostKeyType: host.hostKeyType,
++    hostKeyFingerprint: host.hostKeyFingerprint,
++    passphrase: host.passphrase,
+     privateKeyPath: host.privateKeyPath,
+     privateKey: host.privateKey,
+     password: host.password,
+diff --git a/server/utils/gateway/runtime/host-runtime-supervisor.ts b/server/utils/gateway/runtime/host-runtime-supervisor.ts
+index 3370e72..81b4ffc 100644
+--- a/server/utils/gateway/runtime/host-runtime-supervisor.ts
++++ b/server/utils/gateway/runtime/host-runtime-supervisor.ts
+@@ -24,7 +24,7 @@ import { activeMainThreadMonitor } from "./active-main-thread-monitor";
+ import { threadBroker } from "./broker";
+ import { hostMfaManager } from "../host-mfa/host-mfa-instance";
+ import { hostStore } from "../state/hosts";
+-import { hostLifecycleBus } from "../state/host-events";
++import { hostLifecycleBus, type HostLifecycleEvent } from "../state/host-events";
+ import { codexRuntime, sshConnections } from "../infra/host-services";
+ import { restartCodexDaemon } from "../infra/codex/codex-daemon";
+ import { CodexDaemonOwnershipError } from "../infra/codex/codex-daemon-errors";
+@@ -190,10 +190,10 @@ class HostRuntimeSupervisor {
+   private handleSessionClosed(event: HostSessionClosedEvent) {
+     activeMainThreadMonitor.forgetHost(event.userId, event.hostId);
+     const slot = this.slots.get(this.slotKey(event.userId, event.hostId));
+-    if (!slot || slot.connecting || slot.timer) {
+-      return;
+-    }
++    if (!slot) return;
+     slot.connected = false;
++    if (slot.connecting || slot.timer) return;
++    if (hostMfaManager.isConnectionPaused(slot.userId, slot.hostId)) return;
+     if (hostMfaManager.isMfaHost(event.userId, event.hostId)) {
+       // Reconnecting a keyboard-interactive Host without a user present would immediately block
+       // the shared runtime on another verification prompt. Keep it disconnected and expose the
+@@ -207,6 +207,14 @@ class HostRuntimeSupervisor {
+   connectOnDemand(userId: number, hostId: number) {
+     const slot = this.slots.get(this.slotKey(userId, hostId));
+     if (!slot) throw new Error(`Host ${hostId} is not configured`);
++    if (slot.connected) {
++      runWithGatewayUser(userId, () => hostLifecycleBus.emit({
++        hostId,
++        status: "connected",
++        message: "app-server RPC OK",
++      }));
++      return;
++    }
+     if (slot.connecting) return;
+     // A transport can fail before SSH reaches keyboard-interactive, so the server cannot know
+     // that this is an MFA host yet. This explicit retry covers both cases; requestMfa() publishes
+@@ -218,6 +226,24 @@ class HostRuntimeSupervisor {
+     this.scheduleConnect(slot, 0);
+   }
+ 
++  cancelOnDemand(userId: number, hostId: number) {
++    const slot = this.slots.get(this.slotKey(userId, hostId));
++    if (!slot || slot.connected) return;
++    this.clearTimer(slot);
++    // 先阻止正在等待中的文件、项目和自动重试再拨号，再释放本主机的传输。
++    // 连接池仍由其他主机或 RPC 租约持有时，其他使用者继续使用它。
++    hostMfaManager.pauseConnection(userId, hostId);
++    slot.generation += 1;
++    slot.connecting = false;
++    slot.connectPromise = null;
++    runWithGatewayUser(userId, () => {
++      threadBroker.disconnectHostTransport(hostId);
++      sshConnections.disconnect(hostId);
++      codexRuntime.clearVersionCheck(hostId);
++      hostLifecycleBus.emit(this.canceledEvent(hostId));
++    });
++  }
++
+   async restartDaemon(userId: number, hostId: number) {
+     const slot = this.slots.get(this.slotKey(userId, hostId));
+     if (!slot) throw new Error(`Host ${hostId} is not configured`);
+@@ -261,7 +287,7 @@ class HostRuntimeSupervisor {
+     this.clearTimer(slot);
+     // Deterministic ownership conflicts cannot heal through repeated daemon updates. All
+     // automatic scheduling paths share this gate; the existing sidebar retry is the opt-in.
+-    if (slot.automaticRetryBlocked) return;
++    if (slot.automaticRetryBlocked || hostMfaManager.isConnectionPaused(slot.userId, slot.hostId)) return;
+     const generation = slot.generation;
+     slot.timer = setTimeout(() => {
+       slot.timer = null;
+@@ -308,7 +334,7 @@ class HostRuntimeSupervisor {
+       }
+       throw error;
+     } finally {
+-      hostMfaManager.revokeConnectionPermit(slot.userId, slot.hostId);
++      if (this.isCurrent(slot, generation)) hostMfaManager.revokeConnectionPermit(slot.userId, slot.hostId);
+       // A replaced slot may already own a newer connection attempt. Never clear state belonging
+       // to that newer generation while an older promise is unwinding.
+       this.releaseConnectAttempt(slot, connection);
+@@ -351,15 +377,36 @@ class HostRuntimeSupervisor {
+     return this.started && slot.connected && !slot.connecting && !slot.timer;
+   }
+ 
++  connectionSnapshot(userId: number): HostLifecycleEvent[] {
++    const createdAt = new Date().toISOString();
++    const events: HostLifecycleEvent[] = [];
++    for (const slot of this.slots.values()) {
++      if (slot.userId !== userId || slot.connected) continue;
++      if (hostMfaManager.isConnectionPaused(userId, slot.hostId))
++        events.push({ ...this.canceledEvent(slot.hostId), createdAt });
++      else if (slot.connecting && !hostMfaManager.isWaitingMfa(userId, slot.hostId))
++        events.push({ hostId: slot.hostId, status: "connecting", message: "Connecting", createdAt });
++      else if (!slot.connecting && !hostMfaManager.canStartConnection(userId, slot.hostId))
++        events.push({ ...this.mfaRequiredEvent(slot.hostId), createdAt });
++    }
++    return events;
++  }
++
++  private canceledEvent(hostId: number): Omit<HostLifecycleEvent, "createdAt"> {
++    return { hostId, status: "canceled", message: "SSH connection canceled" };
++  }
++
++  private mfaRequiredEvent(hostId: number): Omit<HostLifecycleEvent, "createdAt"> {
++    return {
++      hostId,
++      status: "mfaRequired",
++      message: "SSH 连接已断开，请手动输入 MFA 验证码后重新连接",
++      messageTranslation: { key: "mfaDisconnected" },
++    };
++  }
++
+   private publishMfaRequired(slot: HostRuntimeSlot) {
+-    runWithGatewayUser(slot.userId, () => {
+-      hostLifecycleBus.emit({
+-        hostId: slot.hostId,
+-        status: "mfaRequired",
+-        message: "SSH 连接已断开，请手动输入 MFA 验证码后重新连接",
+-        messageTranslation: { key: "mfaDisconnected" },
+-      });
+-    });
++    runWithGatewayUser(slot.userId, () => hostLifecycleBus.emit(this.mfaRequiredEvent(slot.hostId)));
+   }
+ 
+   private slotKey(userId: number, hostId: number) {
+diff --git a/server/utils/gateway/runtime/open-snapshot-events.ts b/server/utils/gateway/runtime/open-snapshot-events.ts
+index 1a46de3..2c6a57a 100644
+--- a/server/utils/gateway/runtime/open-snapshot-events.ts
++++ b/server/utils/gateway/runtime/open-snapshot-events.ts
+@@ -11,9 +11,11 @@ import type { ThreadOpenSnapshot } from "./types";
+ import { retainSnapshotHistory } from "./snapshot-history";
+ import { SERVER_TURN_CACHE_LIMIT } from "~~/shared/config";
+ import { mergeTurnItems } from "~~/shared/thread-history/item-merge";
++import { sameItem } from "~~/shared/thread-history/item-identity";
+ 
+ export function applyEventToOpenSnapshot(snapshot: ThreadOpenSnapshot | null, event: AgentEvent) {
+-  if (snapshot === null) {
++  // 待答请求由连接注册表管理。无原生 turnId 的请求也不得创建可操作的时间线轮次。
++  if (snapshot === null || event.type === "serverRequest.requested" || event.type === "serverRequest.resolved") {
+     return snapshot;
+   }
+ 
+@@ -105,18 +107,16 @@ export function preserveCanonicalUserMessagesInOpenSnapshot(
+     const item = recordFromUnknown(gatewayEvent.event.item);
+     return item?.type === "userMessage" && retainedTurnIds.has(String(item.turnId)) ? [item] : [];
+   });
+-  const knownUserIds = new Set(
+-    snapshot.history.thread.turns.flatMap((turn) =>
+-      turn.items.filter((item) => item.type === "userMessage").map((item) => item.id),
+-    ),
++  const knownUsers = snapshot.history.thread.turns.flatMap((turn) =>
++    turn.items.filter((item) => item.type === "userMessage"),
+   );
+   // The page is authoritative, including text updated by deltas. Replaying an earlier item/start
+   // without its deltas regresses that text. Only fill absent user rows omitted by summary pages;
+   // ordinary live notifications continue through the controller after this synchronous commit.
+-  return [...previousMessages, ...retainedMessages].reduce((current, item) => {
+-    const id = idFromUnknown(item.id);
+-    if (knownUserIds.has(id)) return current;
+-    knownUserIds.add(id);
++  // 补录和原生条目可能有同一 clientId。优先匹配原生记录，避免把已确认 ID 改回补录 ID。
++  return [...previousMessages, ...retainedMessages].toReversed().reduce((current, item) => {
++    if (knownUsers.some((known) => sameItem(known, item))) return current;
++    knownUsers.push(item);
+     return applyEventToOpenSnapshot(current, { type: "timeline.item.upsert", item }) ?? current;
+   }, snapshot);
+ }
+@@ -132,12 +132,21 @@ function applySnapshotReducer(snapshot: ThreadOpenSnapshot, event: AgentEvent) {
+         ...snapshot,
+         tokenUsage: normalizeTokenUsage(event.tokenUsage) ?? snapshot.tokenUsage,
+       };
++    case "notice":
++      return event.source === "thread/name/updated"
++        ? {
++            ...snapshot,
++            thread: {
++              ...snapshot.thread,
++              name: typeof event.params.threadName === "string" ? event.params.threadName : null,
++            },
++          }
++        : snapshot;
+     case "error.reported":
+     case "gateway.error":
+     case "gateway.stderr":
+     case "mcp.eventStream.notification":
+     case "mcpServer.startupStatus.updated":
+-    case "notice":
+     case "serverRequest.requested":
+     case "serverRequest.resolved":
+     case "thread.goal.cleared":
+diff --git a/server/utils/gateway/runtime/pending-server-requests.ts b/server/utils/gateway/runtime/pending-server-requests.ts
+index 8407cd1..91a2035 100644
+--- a/server/utils/gateway/runtime/pending-server-requests.ts
++++ b/server/utils/gateway/runtime/pending-server-requests.ts
+@@ -1,17 +1,19 @@
+ import type { GatewayEvent, RpcEnvelope } from "~~/shared/types";
+ import { idFromUnknown, recordFromUnknown } from "~~/shared/utils/records";
+ import { currentGatewayUserId } from "../state/memory";
++import { gatewayEventStore } from "../state/gateway-events";
+ 
+ const MAX_PENDING_SERVER_REQUESTS = 1_000;
+ 
+ class PendingServerRequestRegistry {
+-  private readonly keysByUser = new Map<number, Map<string, true>>();
++  private readonly keysByUser = new Map<number, Map<string, GatewayEvent | null>>();
+ 
+   track(hostId: number, threadId: string, request: RpcEnvelope) {
+     const requestId = idFromUnknown(request.id);
+     if (requestId === null) return;
+     const keys = this.currentUserKeys();
+-    keys.set(this.key(hostId, threadId, requestId), true);
++    const key = this.key(hostId, threadId, requestId);
++    if (!keys.has(key)) keys.set(key, null);
+     while (keys.size > MAX_PENDING_SERVER_REQUESTS) {
+       const oldest = keys.keys().next().value;
+       if (oldest === undefined) break;
+@@ -29,13 +31,31 @@ class PendingServerRequestRegistry {
+     if (requestId !== null) this.resolve(hostId, threadId, requestId);
+   }
+ 
++  has(hostId: number, threadId: string, requestId: string | number) {
++    return this.currentUserKeys().get(this.key(hostId, threadId, requestId)) != null;
++  }
++
+   isPending(event: GatewayEvent) {
+-    if (event.event.type !== "serverRequest.requested") return false;
+-    const requestId = event.event.requestId;
+-    return (
+-      requestId !== null &&
+-      requestId !== undefined &&
+-      this.currentUserKeys().has(this.key(event.hostId, event.threadId, requestId))
++    return event.event.type === "serverRequest.requested" &&
++      this.has(event.hostId, event.threadId, event.event.requestId);
++  }
++
++  remember(event: GatewayEvent) {
++    const { event: packet, hostId, threadId } = event;
++    if (packet.type === "serverRequest.resolved") {
++      this.resolve(hostId, threadId, packet.requestId);
++      return;
++    }
++    if (packet.type !== "serverRequest.requested") return;
++    // 共享 RPC 向各已认证主机别名发布时，首个别名可能先于其他别名的原始帧回调。
++    this.track(hostId, threadId, { id: packet.requestId });
++    this.currentUserKeys().set(this.key(hostId, threadId, packet.requestId), event);
++  }
++
++  forThread(hostId: number, threadId: string) {
++    const prefix = this.connectionPrefix(hostId);
++    return Array.from(this.currentUserKeys()).flatMap(([key, event]) =>
++      key.startsWith(prefix) && event !== null && event.threadId === threadId ? [event] : [],
+     );
+   }
+ 
+@@ -50,7 +70,12 @@ class PendingServerRequestRegistry {
+   }
+ 
+   private key(hostId: number, threadId: string, requestId: string | number) {
+-    return `${hostId}:${threadId}:${requestId}`;
++    return this.connectionPrefix(hostId) + JSON.stringify([threadId, requestId]);
++  }
++
++  private connectionPrefix(hostId: number) {
++    // 断线后重新连接可能从相同的原生请求编号开始，快照只读取当前物理连接世代。
++    return `${hostId}:${JSON.stringify(gatewayEventStore.epoch(hostId))}:`;
+   }
+ 
+   private currentUserKeys() {
+diff --git a/server/utils/gateway/runtime/thread-goals.ts b/server/utils/gateway/runtime/thread-goals.ts
+index 8b13abf..78a7b42 100644
+--- a/server/utils/gateway/runtime/thread-goals.ts
++++ b/server/utils/gateway/runtime/thread-goals.ts
+@@ -32,15 +32,13 @@ export class ThreadGoalService {
+   }
+ 
+   async getThreadGoal(host: HostRecord, threadId: string) {
+-    return this.registry.withScopedSubscription(host, threadId, (controller) =>
+-      controller.enqueue(() =>
+-        controller.client.request(
+-          "thread/goal/get",
+-          { threadId },
+-          120_000,
+-          parseThreadGoalGetResponse,
+-        ),
+-      ),
++    // 读取 Goal 无须取得 writer。历史已只读打开时，再 resume 会把整页变成写锁冲突。
++    const client = await this.registry.getHostClient(host);
++    return client.request(
++      "thread/goal/get",
++      { threadId },
++      120_000,
++      parseThreadGoalGetResponse,
+     );
+   }
+ 
+diff --git a/server/utils/gateway/runtime/thread-history-reader.ts b/server/utils/gateway/runtime/thread-history-reader.ts
+index 68de5f1..095ae32 100644
+--- a/server/utils/gateway/runtime/thread-history-reader.ts
++++ b/server/utils/gateway/runtime/thread-history-reader.ts
+@@ -1,14 +1,22 @@
+-import type { AppServerThread, HostRecord, ThreadTimelineItem } from "~~/shared/types";
++import type {
++  AppServerThread,
++  AppServerTimelinePage,
++  AppServerTurn,
++  HostRecord,
++} from "~~/shared/types";
+ import {
+-  parseThreadTimelinePage,
+   parseThreadItemsReadResponse,
++  parseThreadReadResult,
++  parseThreadTimelinePage,
++  parseThreadTurnsPage,
+ } from "~~/shared/runtime/app-server";
+-import { timelinePageItemsForTurn } from "~~/shared/thread-history/app-server-timeline";
++import { INITIAL_TIMELINE_PAGE_LIMIT, SERVER_TURN_CACHE_LIMIT } from "~~/shared/config";
++import { threadSnapshotStore } from "../state/thread-snapshots";
+ import { threadTimelinePageStore } from "../state/thread-timeline-pages";
+ import type { ControllerRegistry } from "./controller-registry";
+ import { DEFAULT_TIMELINE_PAGE_LIMIT } from "./types";
+-import { INITIAL_TIMELINE_PAGE_LIMIT } from "~~/shared/config";
+-import type { RecoveredTurnTail } from "./thread-tail-recovery";
++
++const legacyCursorPrefix = "legacy-turns:";
+ 
+ export class ThreadHistoryReader {
+   constructor(private readonly registry: ControllerRegistry) {}
+@@ -17,8 +25,11 @@ export class ThreadHistoryReader {
+     host: HostRecord,
+     thread: AppServerThread,
+     limit = INITIAL_TIMELINE_PAGE_LIMIT,
++    fresh = false,
+   ) {
+-    return this.fetchTimelinePage(host, thread.id, null, limit);
++    return thread.historyMode === "legacy"
++      ? this.fetchLegacyPage(host, thread.id, null, limit, fresh)
++      : this.fetchTimelinePage(host, thread.id, null, limit, fresh);
+   }
+ 
+   async listTimelinePage(
+@@ -27,8 +38,26 @@ export class ThreadHistoryReader {
+     cursor: string | null,
+     limit?: number,
+   ) {
+-    // Official history is independent of our disposable snapshot. A reader may expand an old
+-    // Turn after its idle cache expired; authorization/existence still belong to Host/RPC.
++    // 老历史使用完整轮次的原生游标。编码格式使缓存失效后也能继续翻页。
++    if (cursor?.startsWith(legacyCursorPrefix)) {
++      return this.fetchLegacyPage(host, threadId, cursor, limit);
++    }
++    if (cursor === null) {
++      const client = await this.registry.getHostClient(host);
++      const cached = threadSnapshotStore.get(host.id, threadId);
++      const thread =
++        cached?.thread ??
++        (
++          await client.request(
++            "thread/read",
++            { threadId, includeTurns: false },
++            120_000,
++            parseThreadReadResult,
++          )
++        ).thread;
++      // 只读监听来自另一进程，变更不会进入当前写入控制器的时间线缓存。
++      return this.loadInitialTimelinePage(host, thread, limit ?? DEFAULT_TIMELINE_PAGE_LIMIT, true);
++    }
+     return this.fetchTimelinePage(host, threadId, cursor, limit);
+   }
+ 
+@@ -44,33 +73,15 @@ export class ThreadHistoryReader {
+     );
+   }
+ 
+-  async recoverLatestTurnTail(
+-    host: HostRecord,
+-    threadId: string,
+-    turnId: string,
+-  ): Promise<RecoveredTurnTail> {
+-    const latestPage = await this.fetchTimelinePage(host, threadId, null);
+-    const tailItems: ThreadTimelineItem[] = timelinePageItemsForTurn(latestPage, turnId);
+-    const complete = latestPage.data.some(
+-      (entry) => entry.type === "turnStarted" && entry.turnId === turnId,
+-    );
+-
+-    return {
+-      turnId,
+-      olderUserItems: [],
+-      tailItems,
+-      complete,
+-    };
+-  }
+-
+   private async fetchTimelinePage(
+     host: HostRecord,
+     threadId: string,
+     cursor: string | null,
+     limit = DEFAULT_TIMELINE_PAGE_LIMIT,
++    fresh = false,
+   ) {
+     const client = await this.registry.getHostClient(host);
+-    const cached = threadTimelinePageStore.get(host.id, threadId, cursor, limit);
++    const cached = fresh ? null : threadTimelinePageStore.get(host.id, threadId, cursor, limit);
+     if (cached !== null) return cached;
+     const page = await client.request(
+       "thread/timeline/list",
+@@ -78,7 +89,68 @@ export class ThreadHistoryReader {
+       120_000,
+       parseThreadTimelinePage,
+     );
+-    threadTimelinePageStore.set(host.id, threadId, cursor, limit, page);
++    if (!fresh) threadTimelinePageStore.set(host.id, threadId, cursor, limit, page);
++    return page;
++  }
++
++  private async fetchLegacyPage(
++    host: HostRecord,
++    threadId: string,
++    cursor: string | null,
++    limit = DEFAULT_TIMELINE_PAGE_LIMIT,
++    fresh = false,
++  ) {
++    const pageLimit = Math.min(limit, SERVER_TURN_CACHE_LIMIT);
++    const client = await this.registry.getHostClient(host);
++    const cached = fresh ? null : threadTimelinePageStore.get(host.id, threadId, cursor, pageLimit);
++    if (cached !== null) return cached;
++    const turns = await client.request(
++      "thread/turns/list",
++      {
++        threadId,
++        ...(cursor === null ? {} : { cursor: cursor.slice(legacyCursorPrefix.length) }),
++        limit: pageLimit,
++        sortDirection: "desc",
++        itemsView: "full",
++      },
++      120_000,
++      parseThreadTurnsPage,
++    );
++    const page = legacyTimelinePage(turns.data, turns.nextCursor);
++    if (!fresh) threadTimelinePageStore.set(host.id, threadId, cursor, pageLimit, page);
+     return page;
+   }
+ }
++
++function legacyTimelinePage(turns: AppServerTurn[], cursor: string | null): AppServerTimelinePage {
++  const data: AppServerTimelinePage["data"] = [];
++  // 同一个 legacy 轮次始终整轮读取；位置只用于所处页的时间顺序。
++  for (const turn of turns.toReversed()) {
++    data.push({
++      type: "turnStarted",
++      turnId: turn.id,
++      startedAt: turn.startedAt,
++      position: data.length,
++    });
++    for (const item of turn.items) {
++      data.push({ type: "item", turnId: turn.id, item, position: data.length });
++    }
++    if (turn.status !== "inProgress") {
++      data.push({
++        type: "turnCompleted",
++        turnId: turn.id,
++        status: turn.status,
++        error: turn.error,
++        startedAt: turn.startedAt,
++        completedAt: turn.completedAt,
++        durationMs: turn.durationMs,
++        position: data.length,
++      });
++    }
++  }
++  return {
++    data,
++    nextCursor: cursor === null ? null : legacyCursorPrefix + cursor,
++    activeRealtimeSessionAtPageStart: null,
++  };
++}
+diff --git a/server/utils/gateway/runtime/thread-history-refresh.ts b/server/utils/gateway/runtime/thread-history-refresh.ts
+new file mode 100644
+index 0000000..3452657
+--- /dev/null
++++ b/server/utils/gateway/runtime/thread-history-refresh.ts
+@@ -0,0 +1,149 @@
++import type { AgentEvent } from "~~/shared/agent/events";
++import { SERVER_TURN_CACHE_LIMIT } from "~~/shared/config";
++import { applyCanonicalEventToHistory } from "~~/shared/thread-history/canonical-events";
++import { sameItem } from "~~/shared/thread-history/item-identity";
++import { mergeThreadItem, mergeTurnItems } from "~~/shared/thread-history/item-merge";
++import type {
++  ThreadHistoryItem,
++  ThreadHistoryState,
++  ThreadHistoryTurn,
++} from "~~/shared/thread-history/types";
++import { recordFromUnknown } from "~~/shared/utils/records";
++import { gatewayEventStore } from "../state/gateway-events";
++import { threadSnapshotStore } from "../state/thread-snapshots";
++import { applyEventToOpenSnapshot } from "./open-snapshot-events";
++import { threadRuntimeEvents } from "./thread-runtime-events";
++import type { ThreadOpenSnapshot } from "./types";
++
++export type ThreadHistoryRefresh = ReturnType<typeof captureThreadHistoryRefresh>;
++
++export function captureThreadHistoryRefresh(hostId: number, threadId: string) {
++  const epoch = gatewayEventStore.epoch(hostId);
++  const currentEpoch = () => epoch === gatewayEventStore.epoch(hostId);
++  const previous = threadSnapshotStore.get(hostId, threadId);
++  const touched = new Set<string>();
++  const metadata = new Map<string, AgentEvent>();
++  let coldHistory: ThreadHistoryState | null = null;
++  const reduceCold = (event: AgentEvent) => {
++    coldHistory = applyCanonicalEventToHistory(coldHistory, null, threadId, event);
++    if (coldHistory !== null && coldHistory.thread.turns.length > SERVER_TURN_CACHE_LIMIT) {
++      coldHistory.thread.turns = coldHistory.thread.turns.slice(-SERVER_TURN_CACHE_LIMIT);
++    }
++  };
++  if (previous === null) {
++    for (const { event } of gatewayEventStore.list(hostId, threadId, 0, 500)) reduceCold(event);
++  }
++  const dispose = threadRuntimeEvents.subscribe(hostId, threadId, ({ event }) => {
++    if (!currentEpoch()) return;
++    const turnId = eventTurnId(event);
++    if (turnId !== undefined) touched.add(turnId);
++    if (previous === null) reduceCold(event);
++    if (
++      event.type === "thread.settings.updated" ||
++      (event.type === "notice" && event.source === "thread/name/updated")
++    ) {
++      metadata.set(event.type, event);
++    }
++  });
++  return {
++    assertCurrent() {
++      if (!currentEpoch()) throw new Error("Codex history read was superseded by a host reconnect");
++    },
++    dispose,
++    merge(page: ThreadHistoryTurn[]) {
++      const live =
++        (previous === null
++          ? coldHistory
++          : (threadSnapshotStore.get(hostId, threadId) ?? previous).history
++        )?.thread.turns ?? [];
++      const liveTurns = new Map(
++        live
++          .filter((turn) => turn.status === "inProgress" || touched.has(String(turn.id)))
++          .map((turn) => [String(turn.id), turn]),
++      );
++      const turns = page.map((persisted) => {
++        const id = String(persisted.id);
++        const inFlight = liveTurns.get(id);
++        liveTurns.delete(id);
++        return inFlight === undefined ? persisted : mergeOpenTurn(persisted, inFlight);
++      });
++      return [...turns, ...liveTurns.values()];
++    },
++    applyMetadata(snapshot: ThreadOpenSnapshot) {
++      for (const event of metadata.values())
++        snapshot = applyEventToOpenSnapshot(snapshot, event) ?? snapshot;
++      return snapshot;
++    },
++  };
++}
++
++function eventTurnId(event: AgentEvent): string | undefined {
++  switch (event.type) {
++    case "turn.started":
++    case "turn.completed":
++      return event.turn.id == null ? undefined : String(event.turn.id);
++    case "timeline.item.upsert":
++    case "serverRequest.requested": {
++      const turnId = recordFromUnknown(event.item)?.turnId;
++      return typeof turnId === "string" ? turnId : undefined;
++    }
++    case "timeline.item.delta":
++    case "timeline.item.reasoningSummaryPartAdded":
++    case "turn.diff.updated":
++    case "turn.plan.updated":
++    case "turn.usage.upsert":
++      return String(event.turnId);
++    default:
++      return undefined;
++  }
++}
++
++function mergeOpenTurn(persisted: ThreadHistoryTurn, live: ThreadHistoryTurn): ThreadHistoryTurn {
++  const terminal = ["completed", "interrupted", "failed"].includes(String(persisted.status));
++  const source = terminal ? persisted : live;
++  return {
++    ...persisted,
++    ...source,
++    startedAt: source.startedAt ?? persisted.startedAt,
++    itemsView: persisted.itemsView === "full" ? "full" : (source.itemsView ?? persisted.itemsView),
++    items: mergeTurnItems(
++      persisted.items ?? [],
++      (live.items ?? []).map((item) => {
++        const stored = persisted.items?.find((candidate) => sameItem(candidate, item));
++        return stored === undefined ? item : mergeOpenItem(stored, item, terminal);
++      }),
++    ),
++  };
++}
++
++function mergeOpenItem(stored: ThreadHistoryItem, live: ThreadHistoryItem, terminal: boolean) {
++  const completed = terminal || stored.completedAtMs != null || stored.status === "completed";
++  if (completed || stored.type === "userMessage") return mergeThreadItem(live, stored);
++  if (live.completedAtMs != null || live.status === "completed")
++    return mergeThreadItem(stored, live);
++
++  // 同一个条目分别有原生页和实时累计两份状态。只选已知前缀的较新累计值，
++  // 避免把页中已经持久化的增量再次拼接。条目完成通知补齐尚无起点的旧流。
++  const merged = mergeThreadItem(live, stored);
++  return {
++    ...merged,
++    text: newerPrefix(stored.text, live.text),
++    aggregatedOutput: newerPrefix(stored.aggregatedOutput, live.aggregatedOutput),
++    summary: newerParts(stored.summary, live.summary),
++    ...(stored.type === "reasoning" ? { content: newerParts(stored.content, live.content) } : {}),
++  };
++}
++
++function newerPrefix<T>(stored: T, live: T): T {
++  return stored == null ||
++    (typeof live === "string" && typeof stored === "string" && live.startsWith(stored))
++    ? live
++    : stored;
++}
++
++function newerParts(stored: unknown[] | undefined, live: unknown[] | undefined) {
++  if (!stored || !live) return stored ?? live;
++  return Array.from({ length: Math.max(stored.length, live.length) }, (_, index) =>
++    newerPrefix(stored[index], live[index]),
++  );
++}
+diff --git a/server/utils/gateway/runtime/thread-open-service.ts b/server/utils/gateway/runtime/thread-open-service.ts
+index cbe9b57..a6cc5fb 100644
+--- a/server/utils/gateway/runtime/thread-open-service.ts
++++ b/server/utils/gateway/runtime/thread-open-service.ts
+@@ -1,4 +1,4 @@
+-import type { AppServerThread, HostRecord } from "~~/shared/types";
++import type { AppServerThread, HostRecord, ThreadReadOnlyReason } from "~~/shared/types";
+ import type { AppServerTimelinePage } from "~~/shared/runtime/app-server";
+ import { INITIAL_TIMELINE_PAGE_LIMIT } from "~~/shared/config";
+ import {
+@@ -6,6 +6,7 @@ import {
+   runtimeStatusFromThreadState,
+ } from "~~/shared/thread-runtime-status";
+ import { extractThreadSettings, latestTokenUsageFromEvents } from "../protocol/thread-payload";
++import { pendingServerRequests } from "./pending-server-requests";
+ import { gatewayEventStore } from "../state/gateway-events";
+ import { projectStore } from "../state/projects";
+ import { threadMetadataStore } from "../state/thread-metadata";
+@@ -14,24 +15,23 @@ import { ControllerRegistry } from "./controller-registry";
+ import type { ThreadController } from "./thread-controller";
+ import { runtimeLog } from "./runtime-log";
+ import { threadRuntimeEvents } from "./thread-runtime-events";
+-import type { ThreadOpenSnapshot } from "./types";
++import { DEFAULT_TIMELINE_PAGE_LIMIT, type ThreadOpenSnapshot } from "./types";
+ import { preserveCanonicalUserMessagesInOpenSnapshot } from "./open-snapshot-events";
+ import { currentGatewayUserId } from "../state/memory";
+-import { parseThreadReadResult, parseThreadStartResult } from "~~/shared/runtime/app-server";
++import { isAppServerSubAgentThread, parseThreadReadResult, parseThreadStartResult } from "~~/shared/runtime/app-server";
+ import { gatewayThreadFromAppServer } from "../protocol/gateway-thread";
+ import type { ThreadHistoryReader } from "./thread-history-reader";
+-import { installRecoveredTurnTail } from "./thread-tail-recovery";
+ import { timelinePageToTurns } from "~~/shared/thread-history/app-server-timeline";
+ import { threadActivationHistory } from "../protocol/thread-activation-history";
+ import { retainSnapshotHistory } from "./snapshot-history";
+-import { isActiveWriterConflict } from "./active-writer-conflict";
++import { threadReadOnlyReason } from "./active-writer-conflict";
++import { captureThreadHistoryRefresh, type ThreadHistoryRefresh } from "./thread-history-refresh";
+ 
+ export class ThreadOpenService {
+   private readonly pendingRefreshes = new Map<
+     string,
+     {
+       limit: number;
+-      recoverLatestTail: boolean;
+       retryWriter: boolean;
+       promise: Promise<ReturnTypeResult>;
+     }
+@@ -50,31 +50,16 @@ export class ThreadOpenService {
+     retryWriter = false,
+   ) {
+     const cachedSnapshot = threadSnapshotStore.get(host.id, threadId);
+-    if (cachedSnapshot && !retryWriter) {
+-      if (cachedSnapshot.readOnly === true) {
+-        return this.snapshotResult(host, threadId, cachedSnapshot, limit);
+-      }
+-      if (cachedSnapshot.historyTrimmed === true) {
++    if (
++      cachedSnapshot &&
++      (cachedSnapshot.readOnly === true
++        ? !retryWriter
++        : activationController === undefined || activationController.isSubscribed())
++    ) {
++      if (cachedSnapshot.historyTrimmed === true && cachedSnapshot.readOnly !== true) {
+         return this.refreshThreadState(host, threadId, limit, activationController);
+       }
+-      if (
+-        activationController !== undefined &&
+-        !activationController.isSubscribed() &&
+-        this.isThreadRunning(host.id, threadId)
+-      ) {
+-        runtimeLog("thread cache continuity refresh", {
+-          hostId: host.id,
+-          threadId,
+-        });
+-        return this.refreshThreadState(host, threadId, limit, activationController, true);
+-      }
+-      // Runtime notifications are projected into this snapshot as they arrive, including the
+-      // active Turn's cumulative output and status. Re-reading a running thread here would make
+-      // every browser activation call repeat the timeline scan. Only an absent cache requires
+-      // initial history I/O; reconnect gaps use the authoritative refresh path.
+-      // A timeline page can consist entirely of one running Turn. Cache validity is maintained
+-      // by the subscription/recovery lifecycle, never by comparing a Turn count with an entry
+-      // limit. Historical expansion uses its official cursor instead of reopening the thread.
++      // 缓存只证明历史存在；已有原生订阅才证明当前 controller 持有写入资格。
+       return this.snapshotResult(host, threadId, cachedSnapshot, limit);
+     }
+ 
+@@ -84,7 +69,14 @@ export class ThreadOpenService {
+       limit,
+       retryWriter,
+     });
+-    return this.refreshThreadState(host, threadId, limit, activationController, false, retryWriter);
++    // 活动轮次从新 controller 恢复时沿用原有较宽的读取范围，只读取一次原生页。
++    const refreshLimit =
++      cachedSnapshot !== null &&
++      cachedSnapshot.readOnly !== true &&
++      this.isThreadRunning(host.id, threadId)
++        ? Math.max(limit, DEFAULT_TIMELINE_PAGE_LIMIT)
++        : limit;
++    return this.refreshThreadState(host, threadId, refreshLimit, activationController, retryWriter);
+   }
+ 
+   startedThreadResult(host: HostRecord, rawResult: unknown) {
+@@ -138,7 +130,6 @@ export class ThreadOpenService {
+     threadId: string,
+     limit = INITIAL_TIMELINE_PAGE_LIMIT,
+     activationController?: ThreadController,
+-    recoverLatestTail = false,
+     retryWriter = false,
+   ): Promise<ReturnTypeResult> {
+     const key = refreshKey(host.id, threadId);
+@@ -148,22 +139,11 @@ export class ThreadOpenService {
+       // narrower one. Wait for the narrow refresh to settle, then retry so the server cache
+       // monotonically expands to the requested page depth instead of racing two snapshots into the
+       // same store entry.
+-      if (
+-        pending.limit >= limit &&
+-        (!recoverLatestTail || pending.recoverLatestTail) &&
+-        (!retryWriter || pending.retryWriter)
+-      ) {
++      if (pending.limit >= limit && (!retryWriter || pending.retryWriter)) {
+         return pending.promise;
+       }
+       await pending.promise;
+-      return this.refreshThreadState(
+-        host,
+-        threadId,
+-        limit,
+-        activationController,
+-        recoverLatestTail,
+-        retryWriter,
+-      );
++      return this.refreshThreadState(host, threadId, limit, activationController, retryWriter);
+     }
+ 
+     const promise = this.performThreadStateRefresh(
+@@ -171,10 +151,9 @@ export class ThreadOpenService {
+       threadId,
+       limit,
+       activationController,
+-      recoverLatestTail,
+       retryWriter,
+     );
+-    this.pendingRefreshes.set(key, { limit, recoverLatestTail, retryWriter, promise });
++    this.pendingRefreshes.set(key, { limit, retryWriter, promise });
+     try {
+       return await promise;
+     } finally {
+@@ -212,48 +191,34 @@ export class ThreadOpenService {
+     threadId: string,
+     limit: number,
+     activationController?: ThreadController,
+-    recoverLatestTail = false,
+     retryWriter = false,
+   ) {
+-    const loaded = await this.loadRemoteOpenSnapshot(
+-      host,
+-      threadId,
+-      activationController,
+-      limit,
+-      retryWriter,
+-    );
+-    let { snapshot } = loaded;
+-    if (recoverLatestTail) {
+-      const latestTurn = snapshot.history.thread.turns.at(-1);
+-      const latestTurnId = latestTurn?.id === undefined ? "" : String(latestTurn.id);
+-      if (latestTurnId !== "") {
+-        const recovered = await this.historyReader.recoverLatestTurnTail(
+-          host,
+-          threadId,
+-          latestTurnId,
+-        );
+-        snapshot = installRecoveredTurnTail(snapshot, recovered);
+-        if (activationController === undefined)
+-          threadSnapshotStore.set(host.id, threadId, snapshot);
+-        else activationController.setOpenSnapshot(snapshot);
+-      }
++    await this.registry.getHostClient(host);
++    const capture = captureThreadHistoryRefresh(host.id, threadId);
++    try {
++      const loaded = await this.loadRemoteOpenSnapshot(
++        host,
++        threadId,
++        capture,
++        activationController,
++        limit,
++        retryWriter,
++      );
++      const { snapshot } = loaded;
++      capture.assertCurrent();
++      const current = threadSnapshotStore.get(host.id, threadId) ?? snapshot;
++      const status = runtimeStatusFromSnapshotState(current.thread, current.history) ?? "completed";
++      // Reconcile monitor state only after the persisted page and in-flight changes agree.
++      threadRuntimeEvents.record(host.id, threadId, { type: "thread.status.changed", status });
++      return this.snapshotResult(
++        host,
++        threadId,
++        threadSnapshotStore.get(host.id, threadId) ?? current,
++        limit,
++      );
++    } finally {
++      capture.dispose();
+     }
+-    const status = runtimeStatusFromSnapshotState(snapshot.thread, snapshot.history) ?? "completed";
+-    // The refresh event is the backend's canonical correction after reconnect
+-    // or stale running scans; clients must converge on this status.
+-    threadRuntimeEvents.record(host.id, threadId, { type: "thread.status.changed", status });
+-    const recentEvents = gatewayEventStore.list(host.id, threadId, 0, 200);
+-    return {
+-      thread: gatewayThreadFromAppServer(host.id, snapshot.thread),
+-      history: threadActivationHistory(snapshot.history, limit),
+-      runtimeStatus: runtimeStatusFromThreadState(snapshot.thread, snapshot.history, recentEvents),
+-      project: projectStore.ensureForPath(host.id, snapshot.thread.cwd),
+-      oldestTimelineCursor: snapshot.oldestTimelineCursor,
+-      threadSettings: snapshot.threadSettings,
+-      tokenUsage: latestTokenUsageFromEvents(recentEvents) ?? snapshot.tokenUsage,
+-      recentEvents: snapshotRecentEvents(host.id, threadId),
+-      readOnly: snapshot.readOnly === true,
+-    };
+   }
+ 
+   private snapshotResult(
+@@ -272,19 +237,25 @@ export class ThreadOpenService {
+     return {
+       thread: gatewayThreadFromAppServer(host.id, snapshot.thread),
+       history: threadActivationHistory(snapshot.history, limit),
++      pendingRequests: snapshot.readOnly === true ? [] : pendingServerRequests.forThread(host.id, threadId),
+       runtimeStatus: runtimeStatusFromThreadState(snapshot.thread, snapshot.history, recentEvents),
+-      project: projectStore.ensureForPath(host.id, snapshot.thread.cwd),
++      project: snapshot.readOnlyReason === "subagent" ? null : projectStore.ensureForPath(host.id, snapshot.thread.cwd),
+       oldestTimelineCursor: snapshot.oldestTimelineCursor,
+       threadSettings: snapshot.threadSettings,
+       tokenUsage: latestTokenUsageFromEvents(recentEvents) ?? snapshot.tokenUsage,
+       recentEvents: snapshotRecentEvents(host.id, threadId),
+       readOnly: snapshot.readOnly === true,
++      ...(snapshot.readOnlyReason ? { readOnlyReason: snapshot.readOnlyReason } : {}),
++      // 实时归约和发布都在同一事件循环内完成。同步取快照与游标，后续通知走订阅回放。
++      lastEventId: gatewayEventStore.latestId(host.id, threadId),
++      eventEpoch: gatewayEventStore.epoch(host.id),
+     };
+   }
+ 
+   private async loadRemoteOpenSnapshot(
+     host: HostRecord,
+     threadId: string,
++    capture: ThreadHistoryRefresh,
+     activationController?: ThreadController,
+     limit = INITIAL_TIMELINE_PAGE_LIMIT,
+     retryWriter = false,
+@@ -294,14 +265,16 @@ export class ThreadOpenService {
+       try {
+         resumed = await activationController.resumeForHistory();
+       } catch (error: unknown) {
+-        if (!isActiveWriterConflict(error)) throw error;
+-        runtimeLog("thread opened read-only because another app-server owns its writer", {
++        const reason = threadReadOnlyReason(error);
++        if (reason === undefined) throw error;
++        runtimeLog("thread opened read-only after a native resume rejection", {
+           hostId: host.id,
+           hostName: host.name,
+           threadId,
+           retryWriter,
++          reason,
+         });
+-        return this.readStoredOpenSnapshot(host, threadId, limit, true);
++        return this.readStoredOpenSnapshot(host, threadId, capture, limit, reason, error);
+       }
+       const timelinePage = await this.historyReader.loadInitialTimelinePage(
+         host,
+@@ -313,22 +286,24 @@ export class ThreadOpenService {
+         resumed.thread,
+         timelinePage,
+         extractThreadSettings(resumed),
++        capture,
+         activationController,
+-        false,
+       );
+     }
+ 
+     // Non-browser refreshes, such as reconciliation after a failed turn command, already run under
+     // a controller operation and must not acquire another subscription lease. They retain the
+     // metadata + page pair; normal browser cold opens use the combined resume path above.
+-    return this.readStoredOpenSnapshot(host, threadId, limit);
++    return this.readStoredOpenSnapshot(host, threadId, capture, limit);
+   }
+ 
+   private async readStoredOpenSnapshot(
+     host: HostRecord,
+     threadId: string,
++    capture: ThreadHistoryRefresh,
+     limit: number,
+-    readOnly = false,
++    readOnlyReason?: ThreadReadOnlyReason,
++    resumeError?: unknown,
+   ) {
+     const client = await this.registry.getHostClient(host);
+     const read = await client.request(
+@@ -337,14 +312,20 @@ export class ThreadOpenService {
+       120_000,
+       parseThreadReadResult,
+     );
++    // 已卸载的 Codex 子智能体不允许独立 resume。核对持久化身份后读取原历史，
++    // 只读快照不取得写权限，也不登记新的项目。
++    if (readOnlyReason === "subagent" &&
++        (read.thread.id !== threadId || !isAppServerSubAgentThread(read.thread)))
++      throw resumeError ?? new Error("Codex child thread identity changed");
+     const timelinePage = await this.historyReader.loadInitialTimelinePage(host, read.thread, limit);
+     return this.storeRemoteOpenSnapshot(
+       host,
+       read.thread,
+       timelinePage,
+       extractThreadSettings(read.thread),
++      capture,
+       undefined,
+-      readOnly,
++      readOnlyReason,
+     );
+   }
+ 
+@@ -353,11 +334,13 @@ export class ThreadOpenService {
+     thread: AppServerThread,
+     timelinePage: AppServerTimelinePage,
+     threadSettings: ReturnType<typeof extractThreadSettings> | null,
++    capture: ThreadHistoryRefresh,
+     activationController?: ThreadController,
+-    readOnly = false,
++    readOnlyReason?: ThreadReadOnlyReason,
+   ) {
++    capture.assertCurrent();
+     const threadId = thread.id;
+-    projectStore.ensureForPath(host.id, thread.cwd);
++    if (readOnlyReason !== "subagent") projectStore.ensureForPath(host.id, thread.cwd);
+     threadMetadataStore.record(host.id, thread);
+     const previousSnapshot = threadSnapshotStore.get(host.id, threadId);
+     // Preserve missing summary user rows only. Replaying older materialized events over this
+@@ -366,7 +349,7 @@ export class ThreadOpenService {
+     const baseSnapshot = {
+       thread,
+       history: retainSnapshotHistory({
+-        thread: { id: thread.id, turns: timelinePageToTurns(timelinePage) },
++        thread: { id: thread.id, turns: capture.merge(timelinePageToTurns(timelinePage)) },
+       }),
+       oldestTimelineCursor: timelinePage.nextCursor,
+       // For browser activation this value comes directly from thread/resume, including its
+@@ -374,10 +357,11 @@ export class ThreadOpenService {
+       // response is the protocol's persisted thread configuration.
+       threadSettings,
+       tokenUsage: latestTokenUsageFromEvents(recentEvents),
+-      readOnly,
++      readOnly: readOnlyReason !== undefined,
++      readOnlyReason,
+     };
+     const snapshot = preserveCanonicalUserMessagesInOpenSnapshot(
+-      baseSnapshot,
++      capture.applyMetadata(baseSnapshot),
+       previousSnapshot,
+       recentEvents,
+     );
+@@ -410,7 +394,8 @@ function snapshotRecentEvents(hostId: number, threadId: string) {
+   return gatewayEventStore
+     .list(hostId, threadId, 0, 500)
+     .filter(
+-      (event) =>
+-        event.event.type === "timeline.item.upsert" && event.event.item.type === "userMessage",
++      ({ event }) =>
++        (event.type === "timeline.item.upsert" && event.item.type === "userMessage") ||
++        event.type === "turn.plan.updated",
+     );
+ }
+diff --git a/server/utils/gateway/runtime/thread-removal-events.ts b/server/utils/gateway/runtime/thread-removal-events.ts
+deleted file mode 100644
+index f03de8f..0000000
+--- a/server/utils/gateway/runtime/thread-removal-events.ts
++++ /dev/null
+@@ -1,16 +0,0 @@
+-import { EventEmitter } from "@posva/event-emitter";
+-import type { RealtimeServerMessage } from "~~/shared/types";
+-
+-type ThreadRemovedMessage = Extract<RealtimeServerMessage, { type: "thread.removed" }>;
+-const events = new EventEmitter<{ removed: { userId: number; message: ThreadRemovedMessage } }>();
+-
+-export const threadRemovalEvents = {
+-  publish(userId: number, hostId: number, threadId: string) {
+-    events.emit("removed", { userId, message: { type: "thread.removed", hostId, threadId } });
+-  },
+-  subscribe(userId: number, callback: (message: ThreadRemovedMessage) => void) {
+-    return events.on("removed", (event) => {
+-      if (event.userId === userId) callback(event.message);
+-    });
+-  },
+-};
+diff --git a/server/utils/gateway/runtime/thread-runtime-events.ts b/server/utils/gateway/runtime/thread-runtime-events.ts
+index 8ce8e57..7a16220 100644
+--- a/server/utils/gateway/runtime/thread-runtime-events.ts
++++ b/server/utils/gateway/runtime/thread-runtime-events.ts
+@@ -1,3 +1,4 @@
++import { pendingServerRequests } from "./pending-server-requests";
+ import type { GatewayEvent } from "~~/shared/types";
+ import type { AgentEvent } from "~~/shared/agent/events";
+ import type { ProviderAdapter, ProviderNotification } from "../agent/provider-adapter";
+@@ -12,6 +13,7 @@ import { idFromUnknown, recordFromUnknown } from "~~/shared/utils/records";
+ import { threadRuntimeStatusHub } from "./thread-runtime-status-hub";
+ import { runtimeLog } from "./runtime-log";
+ import { remoteHosts } from "../state/remote-hosts";
++import { captureTurnFiles } from "../../selfhost-turn-files";
+ 
+ type ThreadEventSubscriber = (event: GatewayEvent) => void;
+ export type ThreadGoalResolver = () => Promise<unknown>;
+@@ -97,6 +99,10 @@ class ThreadRuntimeEventBus {
+       this.publish(gatewayEvent);
+       return gatewayEvent;
+     }
++    // 已完成的文件凭据跨 SSH 重连保留；在途观察仍按当前连接隔离。
++    const verified = remoteHosts.verifiedIdentityKey(hostId);
++    if (verified)
++      captureTurnFiles(verified, threadId, event, threadSnapshotStore.get(hostId, threadId)?.thread.cwd, remoteKey);
+     remoteHosts.forEachAlias(remoteKey, (aliasHostId) => {
+       // Only the small transport envelope changes. Every alias uses the same provider payload,
+       // snapshot, replay cursor and history pages; user settings and delivery remain scoped here.
+@@ -126,6 +132,7 @@ class ThreadRuntimeEventBus {
+   }
+ 
+   private publish(event: GatewayEvent) {
++    pendingServerRequests.remember(event);
+     for (const subscriber of this.subscribers.get(
+       this.key(currentUserId(), event.hostId, event.threadId),
+     ) ?? []) {
+diff --git a/server/utils/gateway/runtime/thread-settings.ts b/server/utils/gateway/runtime/thread-settings.ts
+index 2f506ce..e45aaac 100644
+--- a/server/utils/gateway/runtime/thread-settings.ts
++++ b/server/utils/gateway/runtime/thread-settings.ts
+@@ -2,6 +2,8 @@ import type { HostRecord, ThreadSettingsState, ThreadSettingsUpdateInput } from
+ import type { ControllerRegistry } from "./controller-registry";
+ import { buildAppServerCollaborationMode } from "../protocol/thread-payload";
+ import { parseTurnSettingsUpdateResponse } from "~~/shared/runtime/app-server";
++import { writeThreadName } from "../../selfhost-thread-title";
++import { threadRuntimeEvents } from "./thread-runtime-events";
+ 
+ export class ThreadSettingsService {
+   constructor(private readonly registry: ControllerRegistry) {}
+@@ -44,7 +46,25 @@ export class ThreadSettingsService {
+       params.collaborationMode = buildAppServerCollaborationMode(input.collaborationMode);
+     }
+     return this.registry.withScopedSubscription(host, threadId, (controller) =>
+-      controller.enqueue(() => controller.client.request("thread/settings/update", params)),
++      controller.enqueue(async () => {
++        const before = controller.getOpenSnapshot()?.threadSettings ?? controller.getResumeSettings();
++        const result = await controller.client.request("thread/settings/update", params);
++        const after = controller.getOpenSnapshot()?.threadSettings ?? controller.getResumeSettings();
++        // 原生成功回执可以是空对象，设置通知也不是逐请求回执。仅在通知尚未更新快照时，
++        // 将 App Server 已接受的配置合入原有快照和重放流，重开会话即可读到同一状态。
++        const collaboration = input.collaborationMode ?? before?.collaborationMode;
++        if (before && before === after && collaboration) {
++          threadRuntimeEvents.record(host.id, threadId, {
++            type: "thread.settings.updated",
++            threadSettings: {
++              ...before,
++              ...input,
++              collaborationMode: buildAppServerCollaborationMode(collaboration),
++            },
++          });
++        }
++        return result;
++      }),
+     );
+   }
+ 
+@@ -74,6 +94,6 @@ export class ThreadSettingsService {
+ 
+   async renameThread(host: HostRecord, threadId: string, name: string) {
+     const client = await this.registry.getHostClient(host);
+-    return client.request("thread/name/set", { threadId, name });
++    return writeThreadName(client, threadId, name);
+   }
+ }
+diff --git a/server/utils/gateway/runtime/thread-tail-recovery.ts b/server/utils/gateway/runtime/thread-tail-recovery.ts
+deleted file mode 100644
+index d8c0af6..0000000
+--- a/server/utils/gateway/runtime/thread-tail-recovery.ts
++++ /dev/null
+@@ -1,68 +0,0 @@
+-import { sameItem } from "~~/shared/thread-history/item-identity";
+-import type { ThreadTimelineItem } from "~~/shared/types";
+-import type { ThreadOpenSnapshot } from "./types";
+-import { retainSnapshotHistory } from "./snapshot-history";
+-
+-export interface RecoveredTurnTail {
+-  turnId: string;
+-  olderUserItems: ThreadTimelineItem[];
+-  tailItems: ThreadTimelineItem[];
+-  complete: boolean;
+-}
+-
+-export function installRecoveredTurnTail(
+-  snapshot: ThreadOpenSnapshot,
+-  recovery: RecoveredTurnTail,
+-): ThreadOpenSnapshot {
+-  return {
+-    ...snapshot,
+-    history: retainSnapshotHistory(
+-      {
+-        thread: {
+-          ...snapshot.history.thread,
+-          turns: snapshot.history.thread.turns.map((turn) => {
+-            if (String(turn.id) !== recovery.turnId) return turn;
+-            const existingItems = Array.isArray(turn.items) ? turn.items : [];
+-            const retainedUsers = existingItems.filter((item) => item.type === "userMessage");
+-            if (recovery.complete) {
+-              return {
+-                ...turn,
+-                items: mergeOrderedItems(retainedUsers, recovery.tailItems),
+-                itemsView: "full" as const,
+-              };
+-            }
+-
+-            // A bounded latest tail is authoritative for recent progress, while summary pages retain
+-            // only the first prompt and final answer. Keep every recovered/submitted user row before
+-            // that tail so a subscription gap cannot make Desktop-originated steer disappear. We do
+-            // not label this partial projection as full: opening intermediate history may still page
+-            // the complete Turn from App Server.
+-            const finalAgent = [...existingItems]
+-              .reverse()
+-              .find((item) => item.type === "agentMessage" && item.phase === "final_answer");
+-            const items = mergeOrderedItems(
+-              [...retainedUsers, ...recovery.olderUserItems],
+-              recovery.tailItems,
+-              finalAgent === undefined ? [] : [finalAgent],
+-            );
+-            return { ...turn, items, itemsView: "summary" as const };
+-          }),
+-        },
+-      },
+-      snapshot.history,
+-    ),
+-  };
+-}
+-
+-function mergeOrderedItems(...groups: ThreadTimelineItem[][]) {
+-  const items: ThreadTimelineItem[] = [];
+-  for (const incoming of groups.flat()) {
+-    const index = items.findIndex((candidate) => sameItem(candidate, incoming));
+-    if (index < 0) {
+-      items.push(incoming);
+-      continue;
+-    }
+-    items[index] = incoming;
+-  }
+-  return items;
+-}
+diff --git a/server/utils/gateway/runtime/turn-commands.ts b/server/utils/gateway/runtime/turn-commands.ts
+index dfa2d28..e884a24 100644
+--- a/server/utils/gateway/runtime/turn-commands.ts
++++ b/server/utils/gateway/runtime/turn-commands.ts
+@@ -3,14 +3,18 @@ import { INITIAL_TIMELINE_PAGE_LIMIT } from "~~/shared/config";
+ import { randomUUID } from "node:crypto";
+ import type { ServerRequestResponseInput, TurnStartInput, TurnSteerInput } from "./types";
+ import type { ControllerRegistry } from "./controller-registry";
+-import { buildTurnStartParams, buildUserInput } from "../protocol/thread-payload";
++import { buildTurnStartParams } from "../protocol/thread-payload";
++import { prepareNativeTurnInput } from "./native-turn-attachments";
+ import { runtimeLog } from "./runtime-log";
++import { pendingServerRequests } from "./pending-server-requests";
++import { gatewayEventStore } from "../state/gateway-events";
+ import type { ThreadOpenService } from "./thread-open-service";
+ import { recordFromUnknown, stringFromUnknown } from "~~/shared/utils/records";
+ import { trimmedOrFallback } from "~~/shared/utils/strings";
+ import { parseTurnStartResponse, parseTurnSteerResponse } from "~~/shared/runtime/app-server";
+ import { recordAcceptedUserMessage } from "./accepted-user-message";
+ import { sendWithUploadedFiles } from "./thread-attachments";
++import { watchFirstTitle, webThreadSource } from "../../selfhost-thread-title";
+ 
+ export class ThreadTurnCommandService {
+   constructor(
+@@ -24,24 +28,39 @@ export class ThreadTurnCommandService {
+       `gateway-${randomUUID()}`,
+     );
+     return this.registry.withScopedSubscription(host, threadId, async (controller) => {
+-      const result = await controller.enqueue(() =>
+-        sendWithUploadedFiles(controller.client, host.id, threadId, input.files, () =>
+-          controller.client.request(
+-            "turn/start",
+-            buildTurnStartParams(threadId, clientUserMessageId, input),
+-            120_000,
+-            parseTurnStartResponse,
+-          ),
+-        ),
+-      );
++      const { result, content } = await controller.enqueue(async () => {
++        const content = await prepareNativeTurnInput(host.id, input);
++        const snapshot = controller.getOpenSnapshot();
++        const thread = snapshot?.thread;
++        const title = thread?.threadSource === webThreadSource && !thread.name && !thread.preview &&
++          !snapshot?.history?.thread?.turns?.length
++          ? watchFirstTitle(controller.client, thread, input.text)
++          : undefined;
++        try {
++          const accepted = await sendWithUploadedFiles(controller.client, host.id, threadId, input.files, () =>
++            controller.client.request(
++              "turn/start",
++              buildTurnStartParams(threadId, clientUserMessageId, input, content),
++              120_000,
++              parseTurnStartResponse,
++            ),
++          );
++          title?.accept(String(accepted.turn?.id ?? ""));
++          return { result: accepted, content };
++        } catch (error) {
++          title?.stop();
++          throw error;
++        }
++      });
+       const turnId = result.turn?.id === undefined ? "" : String(result.turn.id);
+       if (turnId !== "") {
+         recordAcceptedUserMessage({
+           hostId: host.id,
+           threadId,
+           turnId,
++          startsTurn: true,
+           clientUserMessageId,
+-          content: buildUserInput(input),
++          content,
+         });
+       }
+       controller.markActiveMainThread();
+@@ -56,28 +75,30 @@ export class ThreadTurnCommandService {
+     );
+     return this.registry
+       .withScopedSubscription(host, threadId, async (controller) => {
+-        const result = await controller.enqueue(() =>
+-          sendWithUploadedFiles(controller.client, host.id, threadId, input.files, () =>
++        const { result, content } = await controller.enqueue(async () => {
++          const content = await prepareNativeTurnInput(host.id, input);
++          const result = await sendWithUploadedFiles(controller.client, host.id, threadId, input.files, () =>
+             controller.client.request(
+               "turn/steer",
+               {
+                 threadId,
+                 expectedTurnId: input.expectedTurnId,
+                 clientUserMessageId,
+-                input: buildUserInput(input),
+-                additionalContext: input.additionalContext ?? {},
++                input: content,
++                ...(input.additionalContext !== undefined ? { additionalContext: input.additionalContext } : {}),
+               },
+               120_000,
+               parseTurnSteerResponse,
+             ),
+-          ),
+-        );
++          );
++          return { result, content };
++        });
+         recordAcceptedUserMessage({
+           hostId: host.id,
+           threadId,
+           turnId: result.turnId ?? input.expectedTurnId,
+           clientUserMessageId,
+-          content: buildUserInput(input),
++          content,
+         });
+         controller.markActiveMainThread();
+         return result;
+@@ -95,17 +116,6 @@ export class ThreadTurnCommandService {
+       });
+   }
+ 
+-  async compactThread(host: HostRecord, threadId: string) {
+-    // App Server acknowledges submission and emits the compaction lifecycle through the
+-    // shared thread subscription. Keep completion and history updates on that event path.
+-    // Native Op::Compact replaces an active task before starting compaction, as in Codex CLI.
+-    return this.registry.withScopedSubscription(host, threadId, (controller) =>
+-      controller.enqueue(() =>
+-        controller.client.request("thread/compact/start", { threadId }, 120_000),
+-      ),
+-    );
+-  }
+-
+   async interruptTurn(host: HostRecord, threadId: string, turnId: string) {
+     return this.registry.withScopedSubscription(host, threadId, (controller) =>
+       controller.enqueue(() =>
+@@ -122,12 +132,22 @@ export class ThreadTurnCommandService {
+     threadId: string,
+     input: ServerRequestResponseInput,
+   ) {
++    // getHostClient 可能重新连接。取连接前后均核对世代、Thread 和待答范围。
++    const verifyPending = () => {
++      if (
++        input.eventEpoch !== gatewayEventStore.epoch(host.id) ||
++        !pendingServerRequests.has(host.id, threadId, input.requestId)
++      ) {
++        throw Error("This Codex request is no longer pending on this connection.");
++      }
++    };
++    verifyPending();
+     const client = await this.registry.getHostClient(host);
+-    if (input.error) {
+-      client.respondError(input.requestId, input.error.code, input.error.message, input.error.data);
+-    } else {
+-      client.respond(input.requestId, input.result ?? {});
+-    }
++    verifyPending();
++    const sent = input.error
++      ? client.respondError(input.requestId, input.error.code, input.error.message, input.error.data)
++      : client.respond(input.requestId, input.result ?? {});
++    if (sent === false) throw Error("This Codex request has already been answered.");
+   }
+ }
+ 
+diff --git a/server/utils/gateway/runtime/types.ts b/server/utils/gateway/runtime/types.ts
+index 8a50582..1b0fda8 100644
+--- a/server/utils/gateway/runtime/types.ts
++++ b/server/utils/gateway/runtime/types.ts
+@@ -6,6 +6,7 @@ import type {
+   ReasoningSummary,
+   ThreadCollaborationMode,
+   ThreadSettingsState,
++  ThreadReadOnlyReason,
+   ThreadTokenUsageState,
+   ThreadTimelineHistoryState,
+   RpcEnvelope,
+@@ -25,9 +26,11 @@ export interface ThreadOpenSnapshot {
+   threadSettings: ThreadSettingsState | null;
+   tokenUsage: ThreadTokenUsageState | null;
+   readOnly?: boolean;
++  readOnlyReason?: ThreadReadOnlyReason;
+ }
+ 
+ export interface TurnStartInput {
++  sandboxPolicy?: import("~~/shared/permissions").SandboxPolicy;
+   text: string;
+   cwd?: string | null;
+   clientUserMessageId?: string | null;
+@@ -35,6 +38,7 @@ export interface TurnStartInput {
+   effort?: ReasoningEffort | null;
+   summary?: ReasoningSummary | null;
+   approvalPolicy?: ApprovalPolicy | null;
++  approvalsReviewer?: import("~~/shared/permissions").ApprovalsReviewer;
+   collaborationMode?: ThreadCollaborationMode | null;
+   images?: Array<{
+     path?: string;
+@@ -59,6 +63,7 @@ export interface TurnSteerInput {
+ }
+ 
+ export interface ServerRequestResponseInput {
++  eventEpoch: string;
+   requestId: string | number;
+   result?: unknown;
+   error?: {

@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { build } from "esbuild";
@@ -17,6 +18,25 @@ const binary = process.env.SELFHOST_COMPOSER_CODEX_BIN ?? "codex";
 const fixtureHome = await realpath(await mkdtemp(join(tmpdir(), "selfhost-native-composer-")));
 const codexHome = join(fixtureHome, ".codex");
 const cwd = join(fixtureHome, "workspace");
+
+// 必须用交付的网关解析真实 CLI 回包。仅断言原生 CLI 的自读结果会漏掉跨版本字段错误。
+async function loadGatewayProtocol() {
+  const root = resolve(import.meta.dirname, "../..");
+  const source = process.argv[2] ?? join(fixtureHome, "gateway");
+  if (!process.argv[2])
+    await promisify(execFile)("python3", [join(root, "selfhost/gateway/materialize.py"), source]);
+  const outfile = join(fixtureHome, "protocol.mjs");
+  await build({
+    entryPoints: [join(source, "shared/runtime/app-server.ts")],
+    alias: { "~~": source },
+    nodePaths: [join(root, "node_modules")],
+    platform: "node",
+    bundle: true,
+    format: "esm",
+    outfile,
+  });
+  return import(pathToFileURL(outfile).href);
+}
 const skillName = "fixture-review";
 const repoSkill = join(cwd, ".agents/skills/review (workspace)/SKILL.md");
 const repoPhrase = "COMPOSER_FIXTURE_REPO_INSTRUCTIONS_5B5D24";
@@ -252,6 +272,7 @@ trust_level = "trusted"
   await run(["plugin", "add", "--json", "--", pluginId]);
 
   await writeNativeInstructions();
+  const gateway = await loadGatewayProtocol();
   const active = await startAppServer();
   const installed = await active.rpc("plugin/installed", { cwds: [cwd] });
   assert(
@@ -271,7 +292,9 @@ trust_level = "trusted"
     [workspaceSkill, repoPhrase, pluginPhrase],
     [pluginSkill, pluginPhrase, repoPhrase],
   ]) {
-    const { thread } = await active.rpc("thread/start", { cwd });
+    const { thread } = gateway.parseThreadStartResult(
+      await active.rpc("thread/start", { cwd, approvalsReviewer: "user" }),
+    );
     const text = `验证🧪 [$${selected.name}](<${selected.path}>) [@${pluginName}](plugin://${pluginId}) [$Fixture App](${app.path})`;
     const input = nativeUserInputItems({ text });
     assert.deepEqual(input.slice(1), [
@@ -280,8 +303,12 @@ trust_level = "trusted"
       app,
     ]);
     const requestCount = requests.length;
-    const { turn } = await active.rpc("turn/start", { threadId: thread.id, input });
-    const completed = await active.waitForTurn(turn.id);
+    const { turn } = gateway.parseTurnStartResponse(
+      await active.rpc("turn/start", { threadId: thread.id, input, approvalsReviewer: "user" }),
+    );
+    const completed = gateway.threadTurnSchema.parse(await active.waitForTurn(turn.id));
+    assert.equal(gateway.threadTurnSchema.safeParse({ ...completed, clientTurnId: 42 }).success, false);
+    assert.equal(gateway.threadTurnSchema.safeParse({ ...completed, id: "" }).success, false);
     assert.equal(completed.status, "completed", JSON.stringify(completed.error));
     const prompts = requests.slice(requestCount).map((request) => JSON.stringify(request.input));
     assert(prompts.some((prompt) => prompt.includes(input[0].text) && prompt.includes(phrase)));
@@ -362,9 +389,18 @@ trust_level = "trusted"
     `PASS native steer ${active.version}: same active turn, file reference in model input and cold history`,
   );
   for (const { threadId, turnId, text, input } of sent) {
-    const { thread } = await reopened.rpc("thread/read", { threadId, includeTurns: true });
-    const { data: turns } = await reopened.rpc("thread/turns/list", { threadId, limit: 5 });
-    for (const history of [thread.turns, turns]) {
+    const { thread } = gateway.parseThreadReadResult(
+      await reopened.rpc("thread/read", { threadId, includeTurns: true }),
+    );
+    const histories = [thread.turns];
+    for (const itemsView of ["full", "summary"]) {
+      const page = await reopened.rpc("thread/turns/list", { threadId, limit: 5, itemsView });
+      const { data: turns } = gateway.parseThreadTurnsPage(page);
+      assert.equal(Object.hasOwn(turns[0], "metadata"), false);
+      assert.throws(() => gateway.parseThreadTurnsPage({ ...page, data: [{ ...turns[0], id: 0 }] }));
+      histories.push(turns);
+    }
+    for (const history of histories) {
       const content = history
         .find((turn) => turn.id === turnId)
         ?.items.find((item) => item.type === "userMessage")?.content;

@@ -18,7 +18,10 @@ const mocks = {
   `,
   hosts: "export const hostStore = { getWithSecret: (id) => ({ id, name: 'fixture' }) };",
   projects: "export const projectStore = { ensureForPath: () => null };",
-  "thread-metadata": "export const threadMetadataStore = { record() {} };",
+  "thread-metadata": "export const threadMetadataStore = { record() {}, delete() {} };",
+  "selfhost-thread-organization": "export const clearDeletedThreadUnread = () => {};",
+  "user-config-mutation-service": "export const userConfigMutationService = {};",
+  "runtime-config": "export const runtimeConfigStore = { export: () => ({ pinnedThreads: [] }) };",
   "sub-agent-threads": "export const subAgentThreadStore = { recordRuntimeEvent() {} };",
   "thread-notification-dispatcher": "export const dispatchThreadRuntimeNotification = () => {};",
   "thread-runtime-status-hub": "export const threadRuntimeStatusHub = { publish() {} };",
@@ -57,6 +60,8 @@ try {
         export { hostSessionEvents } from './server/utils/gateway/runtime/host-session-events';
         export { threadRuntimeEvents } from './server/utils/gateway/runtime/thread-runtime-events';
         export { threadSnapshotStore } from './server/utils/gateway/state/thread-snapshots';
+        export { threadTimelinePageStore } from './server/utils/gateway/state/thread-timeline-pages';
+        export { discardSelfhostThread } from './server/utils/selfhost-thread-deletion';
         export { appServerThreadSchema } from './shared/runtime/app-server';
         export { realtimeServerMessageSchema } from './shared/runtime/realtime/server-message-schema';
         export { timelinePageToTurns } from './shared/thread-history/app-server-timeline';
@@ -425,6 +430,24 @@ try {
   assert.equal(peerMessages.length, count, "A released observation must not notify the former view");
   assert.equal(gateway.stateFor(peer).threadUnsubscribers.size, 0);
   process.stdout.write("PASS read-only file version changes, fresh pages and lease cleanup\n");
+  const pages = gateway.threadTimelinePageStore;
+  const other = { ...host, id: 2 };
+  gateway.remoteHosts.bind(other, "another-remote", owner);
+  for (const id of [host.id, other.id]) {
+    pages.set(id, threadId, "older", 100, initial);
+    pages.set(id, threadId, "oldest", 50, earlier);
+    pages.set(id, threadId + "-sibling", "older", 100, earlier);
+    gateway.threadSnapshotStore.set(id, threadId, { thread: native });
+  }
+  gateway.discardSelfhostThread(host.id, threadId);
+  gateway.discardSelfhostThread(host.id, threadId);
+  assert.equal(pages.get(host.id, threadId, "older", 100), null);
+  assert.equal(pages.get(host.id, threadId, "oldest", 50), null);
+  assert.equal(gateway.threadSnapshotStore.get(host.id, threadId), null);
+  assert.equal(gateway.threadSnapshotStore.get(other.id, threadId).thread.id, threadId);
+  assert.equal(pages.get(host.id, threadId + "-sibling", "older", 100), earlier);
+  assert.equal(pages.get(other.id, threadId, "older", 100), initial);
+  process.stdout.write("PASS deleting one thread evicts only its authenticated remote's cached pages\n");
 } finally {
   delete globalThis.historyRecoveryFixture;
   await rm(work, { recursive: true, force: true });

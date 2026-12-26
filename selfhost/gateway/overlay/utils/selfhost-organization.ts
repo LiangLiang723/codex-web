@@ -293,7 +293,11 @@ async function dispatch(user: number, hostId: number, a: Definition, scheduled: 
   try {
     const model = a.modelSelection?.modelId,
       effort = a.modelSelection?.options?.reasoningLevel;
-    const policy = a.mode === "guarded" ? "untrusted" : "on-request";
+    // 定时任务不能因主机升级而改走默认自动审批。新建和复用会话使用相同的显式审批人。
+    const permissions = {
+      approvalPolicy: a.mode === "guarded" ? "untrusted" : "on-request",
+      approvalsReviewer: "user",
+    } as const;
     const target = await verifiedTarget(hostId, a.workspacePath, a.targetTaskId);
     // 路径别名重新指向其他目录时保留原定义，实际开轮只用已验证的规范目录。
     if (
@@ -308,7 +312,7 @@ async function dispatch(user: number, hostId: number, a: Definition, scheduled: 
       : await threadBroker.startThread(host, {
           cwd: target.canonicalDirectory,
           model,
-          approvalPolicy: policy,
+          ...permissions,
           sandbox: "workspace-write",
         });
     const threadId = a.targetTaskId ?? started?.thread?.id;
@@ -323,7 +327,7 @@ async function dispatch(user: number, hostId: number, a: Definition, scheduled: 
       cwd: target.canonicalDirectory,
       model,
       effort,
-      approvalPolicy: policy,
+      ...permissions,
       clientUserMessageId: id,
     });
     r.turnId = startedTurn?.turn?.id;

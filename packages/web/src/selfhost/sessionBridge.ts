@@ -8,6 +8,7 @@ import {
 import { type Gateway, type Message, type RemoteModel } from "./gateway.js";
 import {
   array,
+  nativeApprovalSettings,
   nativeMode,
   nativeSandboxPolicy,
   num,
@@ -346,7 +347,7 @@ export class SessionBridge {
           },
         };
       } else {
-        settings.approvalPolicy = nativeMode(p.mode).approvalPolicy;
+        Object.assign(settings, nativeApprovalSettings(p.mode));
         settings.sandboxPolicy = nativeSandboxPolicy(p.mode, rec(current.sandboxPolicy));
       }
       // 原生设置更新通知与历史快照共用一条路径。重新激活暖缓存可能取回旧设置。

@@ -1,0 +1,573 @@
+diff --git a/server/utils/gateway/config/pinned-thread-events.ts b/server/utils/gateway/config/pinned-thread-events.ts
+index e0f9610..f9168d8 100644
+--- a/server/utils/gateway/config/pinned-thread-events.ts
++++ b/server/utils/gateway/config/pinned-thread-events.ts
+@@ -1,15 +1,15 @@
+ import { gatewayLog } from "../logging";
+ 
+-type ConfigChange = "config.pinnedThreads.changed" | "config.sidebar.changed";
+-type PinnedThreadSubscriber = (type: ConfigChange) => void;
++type CatalogDeletion = { hostId: number; threadId: string };
++type UserConfigSubscriber = (deleted?: CatalogDeletion) => void;
+ 
+-class PinnedThreadEvents {
+-  private readonly subscribersByUser = new Map<number, Set<PinnedThreadSubscriber>>();
++class UserConfigEvents {
++  private readonly subscribersByUser = new Map<number, Set<UserConfigSubscriber>>();
+ 
+-  publish(userId: number, type: ConfigChange = "config.pinnedThreads.changed") {
++  publish(userId: number, deleted?: CatalogDeletion) {
+     for (const subscriber of this.subscribersByUser.get(userId) ?? []) {
+       try {
+-        subscriber(type);
++        subscriber(deleted);
+       } catch (error) {
+         gatewayLog("warn", "gateway", "pinned thread subscriber failed", {
+           error: error instanceof Error ? error.message : String(error),
+@@ -18,8 +18,8 @@ class PinnedThreadEvents {
+     }
+   }
+ 
+-  subscribe(userId: number, subscriber: PinnedThreadSubscriber) {
+-    const subscribers = this.subscribersByUser.get(userId) ?? new Set<PinnedThreadSubscriber>();
++  subscribe(userId: number, subscriber: UserConfigSubscriber) {
++    const subscribers = this.subscribersByUser.get(userId) ?? new Set<UserConfigSubscriber>();
+     subscribers.add(subscriber);
+     this.subscribersByUser.set(userId, subscribers);
+     return () => {
+@@ -29,4 +29,5 @@ class PinnedThreadEvents {
+   }
+ }
+ 
+-export const pinnedThreadEvents = new PinnedThreadEvents();
++export const pinnedThreadEvents = new UserConfigEvents();
++export const catalogEvents = new UserConfigEvents();
+diff --git a/server/utils/gateway/config/user-config-mutation-service.ts b/server/utils/gateway/config/user-config-mutation-service.ts
+index a9d3821..d5aaf9b 100644
+--- a/server/utils/gateway/config/user-config-mutation-service.ts
++++ b/server/utils/gateway/config/user-config-mutation-service.ts
+@@ -1,6 +1,9 @@
++import { suspendHostAutomations } from "../../selfhost-automation-binding";
+ import type { GatewayConfig } from "~~/shared/types";
+ import { userStore } from "../auth/users";
+ import { sshConnections } from "../infra/host-services";
++import { withGatewayDatabaseTransaction } from "../storage/database";
++import { remoteHostIdentity } from "~~/shared/utils/workspace";
+ import { hostResourceLifecycle } from "../runtime/host-resource-lifecycle";
+ import { hostRuntimeFingerprint } from "../runtime/host-runtime-fingerprint";
+ import { hostRuntimeSupervisor } from "../runtime/host-runtime-supervisor";
+@@ -10,7 +13,7 @@ import {
+   type StoredHostRecord,
+ } from "../state/memory";
+ import { runtimeConfigFromMemory } from "../http/errors";
+-import { pinnedThreadEvents } from "./pinned-thread-events";
++import { catalogEvents, pinnedThreadEvents } from "./pinned-thread-events";
+ import { gatewayLog } from "../logging";
+ 
+ export class UserConfigMutationService {
+@@ -32,15 +35,28 @@ export class UserConfigMutationService {
+     // SQLite is the durable source of truth. Never expose the draft to subsequent requests when
+     // encryption or persistence fails.
+     replaceCurrentGatewayMemoryState(previousState);
+-    userStore.saveConfig(userId, nextConfig);
+-    replaceCurrentGatewayMemoryState(draftState);
+-    if (
+-      JSON.stringify(previousState.hiddenProjects) !== JSON.stringify(draftState.hiddenProjects)
+-    ) {
+-      attemptRuntimeReconciliation(userId, "sidebar-broadcast", () =>
+-        pinnedThreadEvents.publish(userId, "config.sidebar.changed"),
+-      );
++    const replaced = previousState.hosts.filter((previous) => {
++      const next = draftState.hosts.find((host) => host.id === previous.id);
++      return !next || remoteHostIdentity(next) !== remoteHostIdentity(previous);
++    });
++    const replacedIds = new Set(replaced.map((host) => host.id));
++    if (replacedIds.size) {
++      draftState.savedProjects = draftState.savedProjects.filter((p) => !replacedIds.has(p.hostId));
++      draftState.projects = draftState.projects.filter((p) => !replacedIds.has(p.hostId));
++      draftState.pinnedThreads = draftState.pinnedThreads.filter((p) => !replacedIds.has(p.hostId));
++      nextConfig.projects = draftState.savedProjects;
++      nextConfig.pinnedThreads = draftState.pinnedThreads;
+     }
++    withGatewayDatabaseTransaction((db) => {
++      userStore.saveConfig(userId, nextConfig);
++      for (const id of replacedIds) {
++        db.prepare("DELETE FROM thread_index WHERE user_id=? AND host_id=?").run(userId, id);
++        if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='zcode_project_catalog' AND type='table'").get())
++          db.prepare("DELETE FROM zcode_project_catalog WHERE user_id=? AND host_id=?").run(userId, id);
++        suspendHostAutomations(db,userId,id);
++      }
++    });
++    replaceCurrentGatewayMemoryState(draftState);
+     this.reconcileCommittedConfig(
+       userId,
+       previousState.hosts,
+@@ -48,6 +64,12 @@ export class UserConfigMutationService {
+       previousState.pinnedThreads,
+       draftState.pinnedThreads,
+     );
++    if (
++      JSON.stringify(previousState.hosts) !== JSON.stringify(draftState.hosts) ||
++      JSON.stringify(previousState.savedProjects) !== JSON.stringify(draftState.savedProjects)
++    ) {
++      catalogEvents.publish(userId);
++    }
+     return result;
+   }
+ 
+@@ -113,7 +135,7 @@ function pruneDanglingHostRelations(state: ReturnType<typeof currentGatewayMemor
+   // Relation cleanup belongs to the draft transaction, before SQLite is written. Resource
+   // lifecycle callbacks run after commit and must never mutate durable configuration: doing so
+   // would make memory look correct until the next restart restores orphaned rows from SQLite.
++  state.savedProjects = state.savedProjects.filter((project) => hostIds.has(project.hostId));
+   state.projects = state.projects.filter((project) => hostIds.has(project.hostId));
+   state.pinnedThreads = state.pinnedThreads.filter((thread) => hostIds.has(thread.hostId));
+-  state.hiddenProjects = state.hiddenProjects.filter((project) => hostIds.has(project.hostId));
+ }
+diff --git a/server/utils/gateway/state/host-events.ts b/server/utils/gateway/state/host-events.ts
+index db9a0bc..1b522b7 100644
+--- a/server/utils/gateway/state/host-events.ts
++++ b/server/utils/gateway/state/host-events.ts
+@@ -9,6 +9,7 @@ export type HostLifecycleStatus =
+   | "connecting"
+   | "connected"
+   | "failed"
++  | "canceled"
+   | "mfaRequired";
+ 
+ export interface HostLifecycleEvent {
+diff --git a/server/utils/gateway/state/hosts.ts b/server/utils/gateway/state/hosts.ts
+index db1502d..5a54d3c 100644
+--- a/server/utils/gateway/state/hosts.ts
++++ b/server/utils/gateway/state/hosts.ts
+@@ -4,26 +4,59 @@ import { currentGatewayMemoryState, nextId, nowIso, type StoredHostRecord } from
+ 
+ function sanitizeHost(host: StoredHostRecord): HostRecord {
+   return {
+-    ...host,
++    id: host.id,
++    name: host.name,
++    avatar: host.avatar ?? "server",
++    sshHost: host.sshHost,
++    username: host.username,
++    port: host.port,
++    authMode: host.authMode,
++    privateKeyPath: host.privateKeyPath,
++    hostKeyType: host.hostKeyType,
++    hostKeyFingerprint: host.hostKeyFingerprint,
++    proxyUrl: host.proxyUrl,
++    hasPrivateKey: Boolean(host.privateKey) || Boolean(host.privateKeyPath),
+     hasPassword: Boolean(host.password),
++    createdAt: host.createdAt,
++    updatedAt: host.updatedAt,
+   };
+ }
+ 
+-function normalizeHost(input: HostCreateInput, id = nextId(currentGatewayMemoryState().hosts)) {
++function normalizeHost(
++  input: HostCreateInput,
++  id: number,
++  existing = currentGatewayMemoryState().hosts.find((host) => host.id === id),
++) {
+   const timestamp = nowIso();
+-  const existing = currentGatewayMemoryState().hosts.find((host) => host.id === id);
++  const keyMode = input.authMode === "privateKey";
++  const keyPath = keyMode ? trimmedOrNull(input.privateKeyPath) : null;
++  // The API never returns private material. Blank secret fields retain it while editing.
++  // Selecting a key file replaces a pasted key. Changing auth mode discards the old secret.
++  const privateKey =
++    keyMode && keyPath === null ? (input.privateKey ?? existing?.privateKey ?? null) : null;
++  const password =
++    input.authMode === "password" ? (input.password ?? existing?.password ?? null) : null;
++  const keyReplaced = Boolean(input.privateKey) || keyPath !== (existing?.privateKeyPath ?? null);
++  const passphrase = keyMode
++    ? (input.passphrase ?? (keyReplaced ? null : (existing?.passphrase ?? null)))
++    : null;
+   return {
+     id,
+     name: input.name.trim(),
++    avatar: input.avatar ?? existing?.avatar ?? "server",
+     sshHost: input.sshHost.trim(),
+     username: trimmedOrNull(input.username),
+     port: input.port ?? null,
+     authMode: input.authMode,
+-    privateKeyPath: trimmedOrNull(input.privateKeyPath),
+-    privateKey: input.privateKey ?? null,
+-    password: input.password ?? null,
++    hostKeyType: input.hostKeyType ?? "ssh-ed25519",
++    hostKeyFingerprint: input.hostKeyFingerprint ?? null,
++    privateKeyPath: keyPath,
++    privateKey,
++    password,
++    passphrase,
+     proxyUrl: trimmedOrNull(input.proxyUrl),
+-    hasPassword: Boolean(input.password),
++    hasPrivateKey: Boolean(privateKey) || Boolean(keyPath),
++    hasPassword: Boolean(password),
+     createdAt: existing?.createdAt ?? timestamp,
+     updatedAt: timestamp,
+   };
+@@ -31,10 +64,12 @@ function normalizeHost(input: HostCreateInput, id = nextId(currentGatewayMemoryS
+ 
+ export const hostStore = {
+   replaceHosts(hosts: HostRecord[]) {
++    const ids = new Set(hosts.map((host) => host.id));
++    if (ids.size !== hosts.length) throw new Error("Duplicate host ID");
++    // Reimporting a redacted export preserves the matching host's server-side secrets.
+     currentGatewayMemoryState().hosts = hosts.map((host) => ({
+-      ...host,
+-      proxyUrl: trimmedOrNull(host.proxyUrl),
+-      hasPassword: Boolean(host.password),
++      ...normalizeHost(host, host.id),
++      createdAt: host.createdAt,
+     }));
+   },
+ 
+@@ -58,11 +93,17 @@ export const hostStore = {
+   },
+ 
+   create(input: HostCreateInput): HostRecord {
+-    const host = normalizeHost(input);
++    const host = normalizeHost(input, nextId(currentGatewayMemoryState().hosts));
+     currentGatewayMemoryState().hosts.push(host);
+     return sanitizeHost(host);
+   },
+ 
++  preview(input: HostCreateInput, id?: number): StoredHostRecord | null {
++    const existing = id === undefined ? undefined : this.getWithSecret(id) ?? undefined;
++    if (id !== undefined && existing === undefined) return null;
++    return normalizeHost(input, id ?? 0, existing);
++  },
++
+   update(id: number, input: HostUpdateInput): HostRecord | null {
+     const existing = currentGatewayMemoryState().hosts.find((host) => host.id === id);
+     if (!existing) {
+diff --git a/server/utils/gateway/state/memory.ts b/server/utils/gateway/state/memory.ts
+index 2b1702a..47df32d 100644
+--- a/server/utils/gateway/state/memory.ts
++++ b/server/utils/gateway/state/memory.ts
+@@ -7,6 +7,7 @@ import type {
+ } from "~~/shared/types";
+ import { normalizeNotificationSettings } from "~~/shared/config";
+ import { trimmedOrNull } from "~~/shared/utils/strings";
++import { loadThreadIndex } from "../storage/thread-index";
+ import { AsyncLocalStorage } from "node:async_hooks";
+ 
+ export type StoredHostRecord = HostRecord;
+@@ -36,8 +37,8 @@ export interface SubAgentThreadRecord {
+ export interface GatewayMemoryState {
+   hosts: StoredHostRecord[];
+   projects: ProjectRecord[];
++  savedProjects: ProjectRecord[];
+   pinnedThreads: PinnedThreadRecord[];
+-  hiddenProjects: GatewayConfig["hiddenProjects"];
+   notifications: GatewayConfig["notifications"];
+   threadMetadata: ThreadMetadataRecord[];
+   subAgentThreads: SubAgentThreadRecord[];
+@@ -51,8 +52,8 @@ function createGatewayMemoryState(): GatewayMemoryState {
+   return {
+     hosts: [],
+     projects: [],
++    savedProjects: [],
+     pinnedThreads: [],
+-    hiddenProjects: [],
+     notifications: normalizeNotificationSettings(),
+     threadMetadata: [],
+     subAgentThreads: [],
+@@ -108,13 +109,15 @@ export function bindGatewayUser<Args extends unknown[], Result>(
+ export function buildGatewayMemoryState(config: GatewayConfig): GatewayMemoryState {
+   return {
+     ...createGatewayMemoryState(),
++    savedProjects: [...(config.projects ?? [])],
++    projects: [...(config.projects ?? [])],
++    threadMetadata: loadThreadIndex(currentGatewayUserId()),
+     hosts: config.hosts.map((host) => ({
+       ...host,
+       proxyUrl: trimmedOrNull(host.proxyUrl),
+       hasPassword: typeof host.password === "string" && host.password.length > 0,
+     })),
+     pinnedThreads: normalizePinnedThreads(config.pinnedThreads ?? []),
+-    hiddenProjects: config.hiddenProjects,
+     notifications: normalizeNotificationSettings(config.notifications),
+   };
+ }
+diff --git a/server/utils/gateway/state/projects.ts b/server/utils/gateway/state/projects.ts
+index 4734d96..3032a22 100644
+--- a/server/utils/gateway/state/projects.ts
++++ b/server/utils/gateway/state/projects.ts
+@@ -1,8 +1,7 @@
+ import type { ProjectCreateInput, ProjectRecord } from "~~/shared/types";
+ import { currentGatewayMemoryState, nowIso } from "./memory";
+ 
+-// Directory groups are navigation state, not a second persistent project catalog. Codex owns
+-// thread cwd; pins identify threads independently, so neither needs a Gateway-generated ID.
++// User-selected directories are durable. Other directory groups are discovered from native threads.
+ export const projectStore = {
+   pruneToHosts(hostIds: Set<number>) {
+     currentGatewayMemoryState().projects = this.list().filter((project) =>
+@@ -45,6 +44,18 @@ export const projectStore = {
+     return project;
+   },
+ 
++  save(input: ProjectCreateInput) {
++    const project = this.create(input);
++    const state = currentGatewayMemoryState();
++    state.savedProjects = [
++      ...state.savedProjects.filter(
++        (p) => p.hostId !== project.hostId || p.remotePath !== project.remotePath,
++      ),
++      project,
++    ];
++    return project;
++  },
++
+   ensureForPath(hostId: number, remotePath: string): ProjectRecord {
+     const cwd = remotePath.trim();
+     return (
+diff --git a/server/utils/gateway/state/remote-hosts.ts b/server/utils/gateway/state/remote-hosts.ts
+index 918b487..17a5e58 100644
+--- a/server/utils/gateway/state/remote-hosts.ts
++++ b/server/utils/gateway/state/remote-hosts.ts
+@@ -8,6 +8,7 @@ interface RemoteHostAlias {
+   userId: number;
+   hostId: number;
+   remoteKey: string;
++  identityKey: string;
+   fingerprint: string;
+   owners: Set<object>;
+ }
+@@ -21,7 +22,7 @@ export const remoteHosts = {
+     return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+   },
+ 
+-  bind(host: HostRecord, remoteKey: string, owner: object) {
++  bind(host: HostRecord, remoteKey: string, owner: object, identityKey = remoteKey) {
+     const userId = requiredGatewayUserId();
+     const key = aliasKey(userId, host.id);
+     const fingerprint = hostRuntimeFingerprint(host);
+@@ -34,6 +35,7 @@ export const remoteHosts = {
+       userId,
+       hostId: host.id,
+       remoteKey,
++      identityKey,
+       fingerprint,
+       owners: new Set([owner]),
+     });
+@@ -44,6 +46,11 @@ export const remoteHosts = {
+     return this.keyForUser(requiredGatewayUserId(), hostId);
+   },
+ 
++  // 投递回执需要跨 SSH 重连。回放缓存继续使用含连接世代的 key。
++  verifiedIdentityKey(hostId: number) {
++    return aliases.get(aliasKey(requiredGatewayUserId(), hostId))?.identityKey ?? null;
++  },
++
+   keyForUser(userId: number, hostId: number) {
+     return aliases.get(aliasKey(userId, hostId))?.remoteKey ?? null;
+   },
+diff --git a/server/utils/gateway/state/runtime-config.ts b/server/utils/gateway/state/runtime-config.ts
+index 5e53b5c..05e9645 100644
+--- a/server/utils/gateway/state/runtime-config.ts
++++ b/server/utils/gateway/state/runtime-config.ts
+@@ -12,15 +12,16 @@ export const runtimeConfigStore = {
+     hostStore.replaceHosts(config.hosts);
+     const hostIds = hostStore.hostIds();
+     projectStore.pruneToHosts(hostIds);
++    currentGatewayMemoryState().savedProjects = [];
++    for (const project of config.projects ?? []) {
++      if (hostIds.has(project.hostId)) projectStore.save(project);
++    }
+     threadMetadataStore.pruneToHosts(hostIds);
+     subAgentThreadStore.pruneToHosts(hostIds);
+     currentGatewayMemoryState().pinnedThreads = normalizePinnedThreads(
+       config.pinnedThreads ?? [],
+     ).filter((thread) => hostIds.has(thread.hostId));
+     currentGatewayMemoryState().notifications = normalizeNotificationSettings(config.notifications);
+-    currentGatewayMemoryState().hiddenProjects = config.hiddenProjects.filter((project) =>
+-      hostIds.has(project.hostId),
+-    );
+   },
+ 
+   replacePinnedThreads(pinnedThreads: GatewayConfig["pinnedThreads"]) {
+@@ -37,12 +38,9 @@ export const runtimeConfigStore = {
+   export(): GatewayConfig {
+     return {
+       version: 2,
+-      hosts: hostStore.listWithSecret().map((host) => ({
+-        ...host,
+-        hasPassword: Boolean(host.password),
+-      })),
++      hosts: hostStore.list(),
++      projects: currentGatewayMemoryState().savedProjects,
+       pinnedThreads: currentGatewayMemoryState().pinnedThreads,
+-      hiddenProjects: currentGatewayMemoryState().hiddenProjects,
+       notifications: normalizeNotificationSettings(currentGatewayMemoryState().notifications),
+     };
+   },
+diff --git a/server/utils/gateway/state/thread-metadata.ts b/server/utils/gateway/state/thread-metadata.ts
+index f60f06d..867988c 100644
+--- a/server/utils/gateway/state/thread-metadata.ts
++++ b/server/utils/gateway/state/thread-metadata.ts
+@@ -1,20 +1,24 @@
+-import { currentGatewayMemoryState, toTimestamp } from "./memory";
++import { deleteThreadMetadata, persistThreadMetadata } from "../storage/thread-index";
++import { currentGatewayMemoryState, currentGatewayUserId, toTimestamp } from "./memory";
+ import { parentThreadIdFromMetadata, subAgentThreadStore } from "./sub-agent-threads";
+ import type { AppServerThread } from "~~/shared/types";
+ 
+ export const threadMetadataStore = {
+-  delete(hostId: number, threadId: string) {
+-    const state = currentGatewayMemoryState();
+-    state.threadMetadata = state.threadMetadata.filter(
+-      (thread) => thread.hostId !== hostId || thread.threadId !== threadId,
+-    );
+-  },
+   pruneToHosts(hostIds: Set<number>) {
+     currentGatewayMemoryState().threadMetadata = currentGatewayMemoryState().threadMetadata.filter(
+       (thread) => hostIds.has(thread.hostId),
+     );
+   },
+ 
++  delete(hostId: number, threadId: string) {
++    const userId = currentGatewayUserId();
++    if (userId === null) return;
++    deleteThreadMetadata(userId, hostId, threadId);
++    const state = currentGatewayMemoryState();
++    state.threadMetadata = state.threadMetadata.filter((thread) => thread.hostId !== hostId || thread.threadId !== threadId);
++    state.subAgentThreads = state.subAgentThreads.filter((thread) => thread.hostId !== hostId || thread.threadId !== threadId);
++  },
++
+   deleteForHost(hostId: number) {
+     currentGatewayMemoryState().threadMetadata = currentGatewayMemoryState().threadMetadata.filter(
+       (thread) => thread.hostId !== hostId,
+@@ -55,7 +59,7 @@ export const threadMetadataStore = {
+       if (existing === undefined) {
+         return;
+       }
+-      currentGatewayMemoryState().threadMetadata[index] = {
++      const next = {
+         ...existing,
+         ...metadata,
+         parentThreadId: metadata.parentThreadId ?? existing.parentThreadId,
+@@ -67,8 +71,12 @@ export const threadMetadataStore = {
+         name: metadata.name ?? existing.name,
+         status: metadata.status,
+       };
++      currentGatewayMemoryState().threadMetadata[index] = next;
++      if (JSON.stringify(existing) !== JSON.stringify(next))
++        persistThreadMetadata(currentGatewayUserId(), next);
+     } else {
+       currentGatewayMemoryState().threadMetadata.push(metadata);
++      persistThreadMetadata(currentGatewayUserId(), metadata);
+     }
+   },
+ 
+diff --git a/server/utils/gateway/storage/crypto.ts b/server/utils/gateway/storage/crypto.ts
+index 93370a3..387eae3 100644
+--- a/server/utils/gateway/storage/crypto.ts
++++ b/server/utils/gateway/storage/crypto.ts
+@@ -95,10 +95,8 @@ export function decryptJson(encrypted: string): unknown {
+ 
+ function configEncryptionKey() {
+   const secret = process.env.CODEX_GATEWAY_CONFIG_SECRET ?? "";
+-  if (secret === "" && process.env.NODE_ENV === "production") {
+-    throw new Error("CODEX_GATEWAY_CONFIG_SECRET is required in production");
++  if (secret.length < 32) {
++    throw new Error("CODEX_GATEWAY_CONFIG_SECRET must contain at least 32 characters");
+   }
+-  return createHash("sha256")
+-    .update(secret === "" ? "codex-gateway-development-secret" : secret)
+-    .digest();
++  return createHash("sha256").update(secret).digest();
+ }
+diff --git a/server/utils/gateway/storage/database.ts b/server/utils/gateway/storage/database.ts
+index ca4d75e..991c9ca 100644
+--- a/server/utils/gateway/storage/database.ts
++++ b/server/utils/gateway/storage/database.ts
+@@ -80,6 +80,14 @@ function migrate(db: DatabaseSync) {
+       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+     );
+ 
++    CREATE TABLE IF NOT EXISTS zcode_thread_unread (
++      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++      host_key TEXT NOT NULL,
++      thread_id TEXT NOT NULL,
++      unread_at INTEGER NOT NULL,
++      PRIMARY KEY(user_id, host_key, thread_id)
++    );
++
+     CREATE TABLE IF NOT EXISTS sessions (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+@@ -104,6 +112,12 @@ function migrate(db: DatabaseSync) {
+       PRIMARY KEY (user_id, host_id)
+     );
+ 
++    CREATE TABLE IF NOT EXISTS thread_index (
++      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++      host_id INTEGER NOT NULL, thread_id TEXT NOT NULL, metadata TEXT NOT NULL,
++      PRIMARY KEY (user_id, host_id, thread_id)
++    );
++
+     CREATE TABLE IF NOT EXISTS ssh_host_keys (
+       endpoint TEXT PRIMARY KEY,
+       fingerprint TEXT NOT NULL,
+@@ -163,6 +177,9 @@ function migrate(db: DatabaseSync) {
+       ON tmux_monitors(user_id, host_id, session_name, window_index, pane_index)
+       WHERE status = 'active';
+   `);
++  if (!db.prepare("PRAGMA table_info(users)").all().some((column) => column.name === "avatar")) {
++    db.exec("ALTER TABLE users ADD COLUMN avatar TEXT");
++  }
+   // The directory catalog is no longer durable Gateway state. Existing monitors keep their
+   // host/thread binding; only the obsolete local project reference is removed on startup.
+   const monitorColumns = db.prepare("PRAGMA table_info(tmux_monitors)").all();
+diff --git a/server/utils/gateway/storage/thread-index.ts b/server/utils/gateway/storage/thread-index.ts
+new file mode 100644
+index 0000000..a9dc61d
+--- /dev/null
++++ b/server/utils/gateway/storage/thread-index.ts
+@@ -0,0 +1,43 @@
++import { z } from "zod";
++import { decryptJson, encryptJson } from "./crypto";
++import { gatewayDatabase } from "./database";
++import type { ThreadMetadataRecord } from "../state/memory";
++
++const storedMetadata = z.object({
++  hostId: z.number().int(),
++  threadId: z.string(),
++  parentThreadId: z.string().nullable(),
++  agentNickname: z.string().nullable(),
++  agentRole: z.string().nullable(),
++  title: z.string().nullable(),
++  name: z.string().nullable(),
++  preview: z.string().nullable(),
++  cwd: z.string().nullable(),
++  recencyAt: z.number().nullable(),
++  updatedAt: z.number(),
++});
++// Keep only navigation metadata locally. Turns, item bodies and pending approvals belong to Codex.
++export function loadThreadIndex(userId: number | null): ThreadMetadataRecord[] {
++  if (userId === null) return [];
++  return gatewayDatabase()
++    .prepare("SELECT metadata FROM thread_index WHERE user_id = ?")
++    .all(userId)
++    .map((row) => ({
++      ...storedMetadata.parse(decryptJson(String(row.metadata))),
++      status: { type: "notLoaded" },
++    }));
++}
++
++export function deleteThreadMetadata(userId: number, hostId: number, threadId: string) {
++  gatewayDatabase().prepare("DELETE FROM thread_index WHERE user_id=? AND host_id=? AND thread_id=?")
++    .run(userId, hostId, threadId);
++}
++
++export function persistThreadMetadata(userId: number | null, meta: ThreadMetadataRecord) {
++  if (userId === null) return;
++  gatewayDatabase()
++    .prepare(
++      "INSERT INTO thread_index(user_id,host_id,thread_id,metadata) VALUES (?,?,?,?) ON CONFLICT(user_id,host_id,thread_id) DO UPDATE SET metadata=excluded.metadata",
++    )
++    .run(userId, meta.hostId, meta.threadId, encryptJson(meta));
++}

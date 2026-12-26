@@ -30,14 +30,16 @@ export default defineGatewayEventHandler(async (event) => {
   const { hostId, threadId } = input;
   const host = requireRecord(hostStore.getWithSecret(hostId), "Host not found");
   const thread = await readSelfhostThreadSummary(host, threadId);
-  const current = hostStore.get(hostId);
+  const isCurrentHost = () => {
+    const current = hostStore.get(hostId);
+    return (
+      current !== null &&
+      current.createdAt === host.createdAt &&
+      remoteHostIdentity(current) === remoteHostIdentity(host)
+    );
+  };
   // 原生读取和确认可能晚于 SSH 主机替换，不能把旧操作送到同号的新主机。
-  if (
-    !current ||
-    current.createdAt !== host.createdAt ||
-    remoteHostIdentity(current) !== remoteHostIdentity(host)
-  )
-    throw Error("SSH 主机已变更，请重新打开工作区");
+  if (!isCurrentHost()) throw Error("SSH 主机已变更，请重新打开工作区");
   if (input.operation === "unread") {
     requireRecord(thread, "Thread not found");
     setThreadUnread(
@@ -51,7 +53,11 @@ export default defineGatewayEventHandler(async (event) => {
   }
   if (thread?.ephemeral) throw Error("临时会话没有可永久删除的记录");
   if (thread?.status.type === "active") throw Error("会话正在运行，请结束当前轮次后重试");
-  if (thread) await threadBroker.selfhostCapability(host, "thread/delete", { threadId });
+  if (thread) {
+    await threadBroker.selfhostCapability(host, "thread/delete", { threadId });
+    // 等待删除回包期间同号主机也可能被替换。原机已删除成功，不能清理新主机的导航和缓存。
+    if (!isCurrentHost()) return { deleted: true };
+  }
   // 原生通知可能先于或晚于请求回包。清理可重复，删除失败不会执行。
   discardSelfhostThread(hostId, threadId);
   return { deleted: true };

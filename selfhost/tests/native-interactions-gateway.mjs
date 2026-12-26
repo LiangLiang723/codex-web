@@ -24,6 +24,9 @@ const mocks = {
   "runtime-log": "export const runtimeLog = () => {};",
   "accepted-user-message": "export const recordAcceptedUserMessage = (input) => globalThis.nativeAcceptedFixture.push(input.content);",
   "thread-attachments": "export const sendWithUploadedFiles = (client, hostId, threadId, files, send) => send();",
+  broker: "export const threadBroker = globalThis.fixtureBroker;",
+  "thread-metadata": "export const threadMetadataStore = {};",
+  h3: "export const createError = (options) => Error(options.statusMessage);",
 };
 
 try {
@@ -43,6 +46,10 @@ try {
         export { prepareNativeTurnInput } from './server/utils/gateway/runtime/native-turn-attachments';
         export { SharedCodexClient } from './server/utils/gateway/infra/rpc/shared-codex-client';
         export { realtimeClientMessageSchema } from './shared/runtime/realtime/client-message-schema';
+        export { startTurnFromRealtime } from './server/utils/gateway/realtime/turn-start';
+        export { steerTurnFromRealtime } from './server/utils/gateway/realtime/turn-steer';
+        export { buildThreadStartParams } from './server/utils/gateway/protocol/thread-payload';
+        export { threadStartSchema } from './server/utils/gateway/http/validation/threads';
       `,
     },
     bundle: true,
@@ -76,7 +83,9 @@ try {
       return { size: png.length, stream: (await import("node:stream")).Readable.from([png.subarray(0, 12), png.subarray(12)]) };
     },
   };
+  globalThis.fixtureBroker = {};
   const {
+    startTurnFromRealtime, steerTurnFromRealtime, buildThreadStartParams, threadStartSchema,
     mapCodexNotification,
     pendingServerRequests,
     applyEventToOpenSnapshot,
@@ -147,6 +156,27 @@ try {
   assert.deepEqual(commands.map(({ method }) => method), ["turn/start", "turn/steer"]);
   for (const { params } of commands) assert.deepEqual(params.input, native);
   assert.deepEqual(globalThis.nativeAcceptedFixture, [native, native]);
+  assert(commands.every(({ params }) => !Object.hasOwn(params, "additionalContext")));
+  globalThis.fixtureBroker.startTurn = attachmentService.startTurn.bind(attachmentService);
+  globalThis.fixtureBroker.steerTurn = attachmentService.steerTurn.bind(attachmentService);
+  const scope = { hostId: host.id, requestId: "fixture" };
+  const manual = { approvalPolicy: "on-request", approvalsReviewer: "user" };
+  const creation = realtimeClientMessageSchema.parse({ ...scope, type: "thread.start", ...manual });
+  assert.equal(buildThreadStartParams(threadStartSchema.parse(creation)).approvalsReviewer, "user");
+  for (const type of ["thread.delete", "thread.archive", "thread.compact.start"])
+    assert.equal(realtimeClientMessageSchema.safeParse({ ...scope, threadId, type }).success, false);
+  for (const references of [undefined, []]) {
+    const turn = { ...scope, threadId, text: "continue", ...(references ? { references } : {}) };
+    await startTurnFromRealtime(realtimeClientMessageSchema.parse({ ...turn, type: "turn.start", ...manual }));
+    await steerTurnFromRealtime(realtimeClientMessageSchema.parse({ ...turn, type: "turn.steer", expectedTurnId: turnId }));
+    assert.equal(commands.at(-2).params.approvalsReviewer, "user");
+    assert.equal(commands.at(-1).params.approvalsReviewer, undefined);
+    for (const { params } of commands.slice(-2)) {
+      if (references) assert.deepEqual(params.additionalContext, {});
+      else assert(!Object.hasOwn(params, "additionalContext"));
+    }
+  }
+  console.log("PASS Gateway preserves reviewer choice and distinguishes omitted and empty context");
   console.log("PASS Gateway start and steer use the same native attachment input as replay");
   globalThis.interactionFixtureEpoch = "fixture-remote-one";
   const commandMethod = "item/commandExecution/requestApproval";
@@ -230,5 +260,6 @@ try {
     "PASS native request identity, scope, concurrent decisions and authoritative resolution",
   );
 } finally {
+  delete globalThis.fixtureBroker;
   await rm(work, { recursive: true, force: true });
 }

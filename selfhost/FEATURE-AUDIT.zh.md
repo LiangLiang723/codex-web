@@ -2,7 +2,7 @@
 
 用户已确认保留通用插件、分享、工作流和自动化，移除智谱云依赖。托管分享与内部会话链接分别处理，自动化和工作流不按厂商品牌整体裁撤。
 
-本清单依据 ZCode `a4b4445141eb7d3b3e99eada9292775383bfc44e` 与 Codex Gateway `76200537c19f0c4075153c1458667a07e804db6c` 的源码。下表是自托管构建的功能决策，和各项实际验收状态分开记录。上游版权、Apache NOTICE 和第三方许可随分发保留。
+本清单依据 ZCode `a4b4445141eb7d3b3e99eada9292775383bfc44e` 与 Codex Gateway `fa1cd2b66c8f7e55a93a5bfac9b7beeb6de5c6c2` 的源码。下表是自托管构建的功能决策，和各项实际验收状态分开记录。上游版权、Apache NOTICE 和第三方许可随分发保留。
 
 | 功能 | 源码依据 | 自托管处理 |
 | --- | --- | --- |
@@ -37,6 +37,17 @@
 
 会话、应用与状态的协议依据是 [官方 App Server 文档](https://learn.chatgpt.com/docs/app-server) 和 [Codex 0.170 原生方法定义](https://github.com/openai/codex/blob/rust-v0.170.0/codex-rs/app-server-protocol/schema/typescript/ClientRequest.ts)。验收场景见[会话操作与设置兼容性](../specs/selfhost-codex/README.md#会话操作与设置兼容性)。
 
+
+## 2026-12-26 上游与兼容性复核
+
+| 对象 | 依据与处理 |
+| --- | --- |
+| ZCode | 最新正式标签为 [v4.0.0](https://github.com/zai-org/ZCode/tree/v4.0.0)。[主线源码](https://github.com/zai-org/ZCode/commit/82a618d43999f50b22115cfba5d602ec2c6b9e8b) 已同步 v4.2.0。合并预演有 36 个冲突文件，涉及共享协议、身份及已移除的商业入口。保留当前基线，单独移植编辑器切换与首帧输入保护。 |
+| Gateway | 集成 [fa1cd2b6](https://github.com/yunhaoli24/codex-gateway/commit/fa1cd2b66c8f7e55a93a5bfac9b7beeb6de5c6c2)。保留 SSH 指纹校验、账号隔离、原生目录和会话投递。删除、压缩及目录操作继续使用现有自托管入口，避免两条写入路径。 |
+| 远端 Codex | 用 0.170.0、0.172.0、[0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0) 的真实 App Server 和隔离的模型响应验证开轮、引导、历史及删除。新版返回的客户端轮次 ID 和分页信息已纳入兼容处理。需要人工确认的模式显式指定用户审批。保留主机端 CLI 自行管理。 |
+| ChatGPT | [官方更新](https://help.openai.com/en/articles/6825453-chatgpt-release-notes) 中的产品和账号灰度与 SSH 上 Codex 可调用的工具分开判定。工具按当前远端实际提供的能力展示。 |
+
+详细约束与回归入口见[多版本 App Server 与网关升级](../specs/selfhost-codex/README.md#多版本-app-server-与网关升级)和[账号草稿](../specs/selfhost-codex/account-browser-state.md)。
 
 ## 真实环境验收
 

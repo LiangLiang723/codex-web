@@ -1,0 +1,837 @@
+diff --git a/server/utils/gateway/realtime/connection.ts b/server/utils/gateway/realtime/connection.ts
+index 69bbbf6..3c6c40b 100644
+--- a/server/utils/gateway/realtime/connection.ts
++++ b/server/utils/gateway/realtime/connection.ts
+@@ -114,10 +114,10 @@ export function cleanupRealtimePeer(peer: RealtimePeer) {
+   state.terminalOutputStream = undefined;
+   state.notificationUnsubscribe?.();
+   state.notificationUnsubscribe = undefined;
++  state.catalogUnsubscribe?.();
++  state.catalogUnsubscribe = undefined;
+   state.pinnedThreadsUnsubscribe?.();
+   state.pinnedThreadsUnsubscribe = undefined;
+-  state.threadRemovalUnsubscribe?.();
+-  state.threadRemovalUnsubscribe = undefined;
+   state.threadSectionsUnsubscribe?.();
+   state.threadSectionsUnsubscribe = undefined;
+   state.threadRuntimeStatusUnsubscribe?.();
+diff --git a/server/utils/gateway/realtime/handlers/auth.ts b/server/utils/gateway/realtime/handlers/auth.ts
+index c81cd75..1d34c64 100644
+--- a/server/utils/gateway/realtime/handlers/auth.ts
++++ b/server/utils/gateway/realtime/handlers/auth.ts
+@@ -1,19 +1,15 @@
+ import { randomUUID } from "node:crypto";
++import { subscribeExternalThreadActivity } from "../../../selfhost-thread-activity";
+ import type { RealtimeClientMessage } from "~~/shared/types";
+ import { userStore } from "../../auth/users";
+ import { notificationRealtimeEvents } from "../../notifications/notification-realtime-events";
+-import { threadRemovalEvents } from "../../runtime/thread-removal-events";
+-import { pinnedThreadEvents } from "../../config/pinned-thread-events";
++import { catalogEvents, pinnedThreadEvents } from "../../config/pinned-thread-events";
+ import { sessionRevocationEvents } from "../../auth/session-events";
+ import { hashToken } from "../../storage/crypto";
++import { unsubscribeThread } from "./thread-events";
+ import { subscribeTerminalEvents } from "./terminal";
+ import { subscribeBrowserPreviewEvents } from "./browser-preview";
+-import {
+-  threadTopicKey,
+-  sendRealtimePeerMessage,
+-  stateFor,
+-  type RealtimePeer,
+-} from "../peer-state";
++import { sendRealtimePeerMessage, stateFor, type RealtimePeer } from "../peer-state";
+ import { threadRuntimeStatusHub } from "../../runtime/thread-runtime-status-hub";
+ import { subscribeHostMfa } from "./host-mfa";
+ import { threadSectionEvents } from "../../runtime/thread-section-events";
+@@ -39,6 +35,12 @@ export function authenticatePeer(
+     clearTimeout(current.authTimer);
+   }
+   const connectionId = randomUUID();
++  const stopThreadRuntime = threadRuntimeStatusHub.subscribe(user.id, (update) => {
++    sendRealtimePeerMessage(peer, { type: "thread.runtime.updated", update });
++  });
++  const stopExternalActivity = subscribeExternalThreadActivity(user.id, (hostId) => {
++    sendRealtimePeerMessage(peer, { type: "thread.externalActivity.changed", hostId });
++  });
+   Object.assign(current, {
+     authenticated: true,
+     userId: user.id,
+@@ -54,16 +56,13 @@ export function authenticatePeer(
+     notificationUnsubscribe: notificationRealtimeEvents.subscribe(user.id, (notification) => {
+       sendRealtimePeerMessage(peer, { type: "notification.published", notification });
+     }),
+-    pinnedThreadsUnsubscribe: pinnedThreadEvents.subscribe(user.id, (type) => {
+-      sendRealtimePeerMessage(peer, { type });
++    catalogUnsubscribe: catalogEvents.subscribe(user.id, (deleted) => {
++      // 删除可能早于激活完成。沿用主动退订路径中止旧读，防止迟到的快照重新挂载。
++      if (deleted) unsubscribeThread(peer, { type: "thread.unsubscribe", ...deleted });
++      sendRealtimePeerMessage(peer, { type: "config.catalog.changed", ...(deleted ? { deleted } : {}) });
+     }),
+-    threadRemovalUnsubscribe: threadRemovalEvents.subscribe(user.id, (event) => {
+-      const key = threadTopicKey(event.hostId, event.threadId);
+-      current.threadActivations.get(key)?.abort();
+-      current.threadActivations.delete(key);
+-      current.threadUnsubscribers.get(key)?.();
+-      current.threadUnsubscribers.delete(key);
+-      sendRealtimePeerMessage(peer, event);
++    pinnedThreadsUnsubscribe: pinnedThreadEvents.subscribe(user.id, () => {
++      sendRealtimePeerMessage(peer, { type: "config.pinnedThreads.changed" });
+     }),
+     threadSectionsUnsubscribe: threadSectionEvents.subscribe(
+       user.id,
+@@ -76,9 +75,10 @@ export function authenticatePeer(
+         });
+       },
+     ),
+-    threadRuntimeStatusUnsubscribe: threadRuntimeStatusHub.subscribe(user.id, (update) => {
+-      sendRealtimePeerMessage(peer, { type: "thread.runtime.updated", update });
+-    }),
++    threadRuntimeStatusUnsubscribe: () => {
++      stopThreadRuntime();
++      stopExternalActivity();
++    },
+   });
+   sendRealtimePeerMessage(peer, { type: "ready", connectionId });
+   sendRealtimePeerMessage(peer, {
+diff --git a/server/utils/gateway/realtime/handlers/files.ts b/server/utils/gateway/realtime/handlers/files.ts
+index a26e8e7..f331a13 100644
+--- a/server/utils/gateway/realtime/handlers/files.ts
++++ b/server/utils/gateway/realtime/handlers/files.ts
+@@ -55,6 +55,7 @@ export async function subscribeProjectFiles(
+       if (event.type === "changed") {
+         sendRealtimePeerMessage(peer, {
+           type: "file.watch.changed",
++          subscriptionId: request.requestId,
+           hostId: host.id,
+           cwd: request.cwd,
+           threadId: request.threadId,
+@@ -68,6 +69,7 @@ export async function subscribeProjectFiles(
+       releaseLeases();
+       sendRealtimePeerMessage(peer, {
+         type: "file.watch.closed",
++        subscriptionId: request.requestId,
+         hostId: host.id,
+         cwd: request.cwd,
+         threadId: request.threadId,
+diff --git a/server/utils/gateway/realtime/handlers/host-lifecycle.ts b/server/utils/gateway/realtime/handlers/host-lifecycle.ts
+index 4c0a696..01eac8c 100644
+--- a/server/utils/gateway/realtime/handlers/host-lifecycle.ts
++++ b/server/utils/gateway/realtime/handlers/host-lifecycle.ts
+@@ -1,7 +1,8 @@
+ import { hostLifecycleBus, type HostLifecycleEvent } from "../../state/host-events";
+ import { hostUpgradeState } from "../../state/host-upgrades";
+ import type { RealtimeClientMessage } from "~~/shared/types";
+-import { sendRealtimePeerMessage, stateFor, type RealtimePeer } from "../peer-state";
++import { hostRuntimeSupervisor } from "../../runtime/host-runtime-supervisor";
++import { authenticatedUserId, sendRealtimePeerMessage, stateFor, type RealtimePeer } from "../peer-state";
+ 
+ export function subscribeHostLifecycle(peer: RealtimePeer) {
+   const state = stateFor(peer);
+@@ -15,6 +16,8 @@ export function subscribeHostLifecycle(peer: RealtimePeer) {
+     stopLifecycle();
+     stopUpgrades();
+   };
++  // Gateway 重启时发布的 MFA 门禁早于浏览器订阅，首次连接必须读取所属账号的当前状态。
++  for (const event of hostRuntimeSupervisor.connectionSnapshot(authenticatedUserId(peer))) send(event);
+ }
+ 
+ export function readHostUpgrades(
+diff --git a/server/utils/gateway/realtime/handlers/host-metrics.ts b/server/utils/gateway/realtime/handlers/host-metrics.ts
+index e9d073d..9377ea4 100644
+--- a/server/utils/gateway/realtime/handlers/host-metrics.ts
++++ b/server/utils/gateway/realtime/handlers/host-metrics.ts
+@@ -14,7 +14,7 @@ export function subscribeHostMetrics(
+   request: Extract<RealtimeClientMessage, { type: "host.metrics.subscribe" }>,
+ ) {
+   const userId = authenticatedUserId(peer);
+-  const host = hostStore.get(request.hostId);
++  const host = hostStore.getWithSecret(request.hostId);
+   if (host === null) throw new Error(`Host ${request.hostId} not found`);
+   const subscriptions = stateFor(peer).hostMetricsUnsubscribers;
+   replaceSubscription(subscriptions, request.hostId, () =>
+diff --git a/server/utils/gateway/realtime/handlers/host-mfa.ts b/server/utils/gateway/realtime/handlers/host-mfa.ts
+index 2dee651..122c3ff 100644
+--- a/server/utils/gateway/realtime/handlers/host-mfa.ts
++++ b/server/utils/gateway/realtime/handlers/host-mfa.ts
+@@ -48,5 +48,5 @@ export function handleHostMfaCancel(
+   peer: RealtimePeer,
+   request: Extract<RealtimeClientMessage, { type: "host.mfa.cancel" }>,
+ ) {
+-  hostMfaManager.cancelMfa(authenticatedUserId(peer), request.hostId);
++  hostRuntimeSupervisor.cancelOnDemand(authenticatedUserId(peer), request.hostId);
+ }
+diff --git a/server/utils/gateway/realtime/handlers/thread-events.ts b/server/utils/gateway/realtime/handlers/thread-events.ts
+index 73fd443..b7d8509 100644
+--- a/server/utils/gateway/realtime/handlers/thread-events.ts
++++ b/server/utils/gateway/realtime/handlers/thread-events.ts
+@@ -1,12 +1,18 @@
+ import type { GatewayEvent, HostRecord, RealtimeClientMessage } from "~~/shared/types";
++import { parseFsFileVersion } from "~~/shared/runtime/app-server/file-system";
+ import { requireRecord } from "../../http/validation/common";
+ import { threadOpenSchema, threadStartSchema } from "../../http/validation/threads";
+ import { buildThreadStartParams } from "../../protocol/thread-payload";
+ import { threadBroker } from "../../runtime/broker";
+ import type { ThreadSubscriptionLease } from "../../runtime/controller-registry";
++import { gatewayLog } from "../../logging";
+ import { threadRuntimeEvents } from "../../runtime/thread-runtime-events";
++import { hostSessionEvents } from "../../runtime/host-session-events";
++import { hostLifecycleBus } from "../../state/host-events";
+ import { gatewayEventStore } from "../../state/gateway-events";
+ import { hostStore } from "../../state/hosts";
++import { webThreadSource } from "../../../selfhost-thread-title";
++import { createNativeDeliveryThread, receiptResult } from "../../../selfhost-delivery";
+ import { bindGatewayUser } from "../../state/memory";
+ import {
+   runPeerScoped,
+@@ -16,6 +22,8 @@ import {
+   type RealtimePeer,
+ } from "../peer-state";
+ 
++const HISTORY_FILE_CHECK_MS = 1500;
++
+ export async function subscribeThread(
+   peer: RealtimePeer,
+   message: Extract<RealtimeClientMessage, { type: "thread.subscribe" }>,
+@@ -70,20 +78,13 @@ export async function activateThread(
+   const key = threadTopicKey(input.hostId, input.threadId);
+   const pending = beginThreadActivation(peer, key);
+   if (pending.signal.aborted) return;
+-  // Capture the replay cursor before reading the snapshot. Events emitted while thread/read is in
+-  // flight are then replayed by subscribeThreadEvents; capturing it afterwards would pair an old
+-  // snapshot with a newer cursor and permanently skip those events.
+   const activationLease = threadBroker.retainThreadActivation(host, input.threadId);
+   // Codex RPC reads are not cancellable. Keep their lease until finally, then dispose; cancelling
+   // the browser owner prevents late attachment without closing a controller during thread/resume.
+   let leaseTransferred = false;
+   try {
+     const activationController = await activationLease.ready;
+-    if (pending.signal.aborted) return;
+-    // Authentication establishes the remote identity. Capture its shared cursor after acquiring
+-    // that lease, but before reading history, so another user's in-flight events are replayed.
+-    const lastEventId = gatewayEventStore.latestId(input.hostId, input.threadId);
+-    const eventEpoch = gatewayEventStore.epoch(input.hostId);
++    if (pending.signal.aborted) throw new Error("Thread activation was superseded");
+     const result = await threadBroker.openThread(
+       host,
+       input.threadId,
+@@ -91,15 +92,20 @@ export async function activateThread(
+       activationController,
+       input.retryWriter,
+     );
+-    if (pending.signal.aborted) return;
++    if (pending.signal.aborted) throw new Error("Thread activation was superseded");
++    const { lastEventId, eventEpoch } = result;
++    const activeTurn = result.history.thread.turns.at(-1);
++    const recoveryEvent =
++      activeTurn?.status === "inProgress" && eventEpoch === gatewayEventStore.epoch(input.hostId)
++        ? latestModelRecoveryEvent(input.hostId, input.threadId, String(activeTurn.id), lastEventId)
++        : undefined;
+     sendRealtimePeerMessage(peer, {
+       type: "thread.snapshot",
+       requestId: message.requestId,
+       hostId: input.hostId,
+       threadId: input.threadId,
+-      lastEventId,
+-      eventEpoch,
+       ...result,
++      recentEvents: recoveryEvent ? [...result.recentEvents, recoveryEvent] : result.recentEvents,
+     });
+     if (result.readOnly !== true) {
+       subscribeThreadEvents(peer, host, input.threadId, lastEventId, eventEpoch, {
+@@ -107,6 +113,10 @@ export async function activateThread(
+         controller: activationController,
+       });
+       leaseTransferred = true;
++    } else {
++      subscribeThreadEvents(peer, host, input.threadId, lastEventId, eventEpoch, undefined, {
++        historyPath: result.readOnlyReason === "activeWriter" ? result.thread.path : null,
++      });
+     }
+     if (
+       result.readOnly !== true &&
+@@ -131,17 +141,79 @@ export async function activateThread(
+   }
+ }
+ 
++function latestModelRecoveryEvent(
++  hostId: number,
++  threadId: string,
++  turnId: string,
++  cursor: number,
++) {
++  // 订阅游标会跳过已有事件。只带回活动轮次在该游标前仍有效的恢复通知，后续事件走原回放。
++  const latest = gatewayEventStore.list(hostId, threadId, 0, 500).findLast(({ id, event }) => {
++    if (id > cursor) return false;
++    switch (event.type) {
++      case "error.reported":
++        return event.params.turnId === turnId;
++      case "notice":
++        return (
++          event.source === "warning" &&
++          event.params.threadId === threadId &&
++          typeof event.params.message === "string" &&
++          event.params.message.startsWith("Falling back from WebSockets to HTTPS transport")
++        );
++      case "timeline.item.delta":
++        return (
++          event.turnId === turnId && event.channel !== "commandOutput" && event.delta.length > 0
++        );
++      case "timeline.item.upsert":
++        return (
++          event.item.turnId === turnId &&
++          typeof event.item.type === "string" &&
++          event.item.type !== "userMessage" &&
++          (event.item.status === "inProgress" || event.item.type === "agentMessage")
++        );
++      case "turn.started":
++      case "turn.completed":
++        return true;
++      default:
++        return false;
++    }
++  });
++  return latest?.event.type === "notice" ||
++    (latest?.event.type === "error.reported" && latest.event.params.willRetry === true)
++    ? latest
++    : undefined;
++}
++
+ export async function startThread(
+   peer: RealtimePeer,
+   message: Extract<RealtimeClientMessage, { type: "thread.start" }>,
+ ) {
+   const input = threadStartSchema.parse(message);
+   const host = requireRecord(hostStore.getWithSecret(input.hostId), "Host not found");
+-  const result = await threadBroker.startThread(
++  const start = (bind?: (threadId: string) => void) => threadBroker.startThread(
+     host,
+-    buildThreadStartParams(input),
++    {
++      ...buildThreadStartParams(input),
++      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
++      threadSource: webThreadSource,
++    },
+     input.provider,
++    bind,
+   );
++  if (message.deliveryId) {
++    if (!input.cwd) throw new Error("Tracked thread creation requires a workspace");
++    const receipt = await createNativeDeliveryThread(
++      host, input.cwd, message.deliveryId, message.firstInputExpected === true, start,
++    );
++    sendRealtimePeerMessage(peer, {
++      type: "thread.delivery.state",
++      requestId: message.requestId,
++      hostId: input.hostId,
++      ...receiptResult(receipt),
++    });
++    return;
++  }
++  const result = await start();
+   const threadId = String(result.thread.id);
+   // A newly started thread can emit notifications before thread/start returns its id. Replaying
+   // from zero is safe for a new identity and avoids advancing past those startup events.
+@@ -200,6 +272,7 @@ function subscribeThreadEvents(
+     lease: ThreadSubscriptionLease;
+     controller: Awaited<ThreadSubscriptionLease["ready"]>;
+   },
++  readOnly?: { historyPath: string | null },
+ ) {
+   const hostId = host.id;
+   const eventEpoch = gatewayEventStore.epoch(hostId);
+@@ -229,22 +302,36 @@ function subscribeThreadEvents(
+   }
+   let sentThroughId = afterId;
+   let invalidated = false;
++  let interrupted = false;
+   let releaseSubscription = () => {};
++  const invalidate = (epoch: string) => {
++    if (invalidated) return;
++    invalidated = true;
++    sendRealtimePeerMessage(peer, {
++      type: "thread.events.gap",
++      hostId,
++      threadId,
++      afterId: sentThroughId,
++      lastEventId: gatewayEventStore.latestId(hostId, threadId),
++      eventEpoch: epoch,
++    });
++    releaseSubscription();
++  };
++  const stopClose = hostSessionEvents.onClosed(({ userId, hostId: closedHost }) => {
++    if (userId === state.userId && closedHost === hostId) interrupted = true;
++  });
++  const stopConnect = hostLifecycleBus.subscribe((event) => {
++    if (event.hostId !== hostId || event.status !== "connected") return;
++    const current = gatewayEventStore.epoch(hostId);
++    // 仅 SSH 重连时浏览器 WebSocket 还在线；一轮可能已经在离线窗口结束。
++    // 重新认证后一旦有可用主机，即使没有任何新轮次通知也主动让旧订阅补读。
++    if (interrupted || current !== eventEpoch) invalidate(current);
++  });
+   const sendOnce = (event: GatewayEvent) => {
++    if (interrupted || invalidated) return;
+     const currentEpoch = gatewayEventStore.epoch(hostId);
+     if (currentEpoch !== eventEpoch) {
+-      if (!invalidated) {
+-        invalidated = true;
+-        sendRealtimePeerMessage(peer, {
+-          type: "thread.events.gap",
+-          hostId,
+-          threadId,
+-          afterId: sentThroughId,
+-          lastEventId: gatewayEventStore.latestId(hostId, threadId),
+-          eventEpoch: currentEpoch,
+-        });
+-        releaseSubscription();
+-      }
++      invalidate(currentEpoch);
+       return;
+     }
+     if (event.id <= sentThroughId) return;
+@@ -253,7 +340,7 @@ function subscribeThreadEvents(
+     // allocation for every token emitted during a long-running turn.
+     sentThroughId = event.id;
+     // Output windows are bounded once when entering the replay store, shared by every browser.
+-    sendRealtimePeerMessage(peer, { type: "thread.event", event });
++    sendRealtimePeerMessage(peer, { type: "thread.event", event, eventEpoch });
+   };
+ 
+   let replaying = true;
+@@ -263,32 +350,78 @@ function subscribeThreadEvents(
+   // up with the active-status broadcast. Keep the shared subscription for the browser's lifetime;
+   // explicit unsubscribe, cache eviction, and WebSocket close release it through this one owner.
+   // Monitor-only subscriptions still release on idle; they have no browser reading the thread.
+-  const upstreamLease =
+-    activation?.lease ?? threadBroker.retainUpstreamSubscription(host, threadId, "browser");
++  const upstreamLease = readOnly
++    ? undefined
++    : (activation?.lease ?? threadBroker.retainUpstreamSubscription(host, threadId, "browser"));
+ 
+-  const unsubscribe = threadRuntimeEvents.subscribe(
+-    hostId,
+-    threadId,
+-    bindGatewayUser((event) => {
+-      if (replaying) {
+-        liveQueue.push(event);
+-        return;
+-      }
+-      sendOnce(event);
+-    }),
+-  );
++  const unsubscribe = readOnly
++    ? undefined
++    : threadRuntimeEvents.subscribe(
++        hostId,
++        threadId,
++        bindGatewayUser((event) => {
++          if (replaying) {
++            liveQueue.push(event);
++            return;
++          }
++          sendOnce(event);
++        }),
++      );
++  let historyCheck: ReturnType<typeof setTimeout> | undefined;
+   releaseSubscription = () => {
+-    unsubscribe();
+-    upstreamLease.release();
++    stopClose();
++    stopConnect();
++    unsubscribe?.();
++    upstreamLease?.release();
++    clearTimeout(historyCheck);
+     if (state.threadUnsubscribers.get(key) === releaseSubscription) {
+       state.threadUnsubscribers.delete(key);
+     }
+   };
+   state.threadUnsubscribers.set(key, releaseSubscription);
++  const historyPath = readOnly?.historyPath;
++  if (historyPath) {
++    const isCurrent = () =>
++      !interrupted && !invalidated && state.threadUnsubscribers.get(key) === releaseSubscription;
++    let version: string | undefined;
++    let failed = false;
++    // 实测原生写入者保持文件打开时 fs/watch 会漏报追加。用远端文件版本判断
++    // 是否补读，完成上一条元数据查询后再安排下一条。
++    const checkHistory = async () => {
++      if (!isCurrent()) return;
++      const current = gatewayEventStore.epoch(hostId);
++      if (current !== eventEpoch) {
++        invalidate(current);
++        return;
++      }
++      try {
++        const client = await threadBroker.getHostClient(host);
++        if (!isCurrent()) return;
++        const file = await client.request("fs/getMetadata", { path: historyPath }, 10_000, parseFsFileVersion);
++        if (!isCurrent() || !file.isFile) return;
++        failed = false;
++        const next = `${file.createdAtMs}:${file.modifiedAtMs}`;
++        if (next === version) return;
++        version = next;
++        sendRealtimePeerMessage(peer, { type: "thread.history.changed", hostId, threadId, eventEpoch });
++      } catch {
++        if (isCurrent() && !failed) {
++          failed = true;
++          gatewayLog("warn", "gateway", "Read-only thread history metadata unavailable", { hostId, threadId });
++        }
++      } finally {
++        if (isCurrent()) historyCheck = setTimeout(checkHistory, HISTORY_FILE_CHECK_MS);
++      }
++    };
++    void runPeerScoped(peer, checkHistory);
++  }
++  if (upstreamLease === undefined) return;
+   void runPeerScoped(peer, () =>
+     (activation === undefined
+       ? upstreamLease.ready
+-      : activation.controller.ensureSubscribed()
++      : activation.controller.isSubscribed()
++        ? Promise.resolve()
++        : activation.controller.ensureSubscribed()
+     ).catch((error: unknown) => {
+       recordGatewayError(hostId, threadId, error, "Failed to subscribe thread upstream");
+       if (state.threadUnsubscribers.get(key) === releaseSubscription) releaseSubscription();
+diff --git a/server/utils/gateway/realtime/handlers/thread-removal.ts b/server/utils/gateway/realtime/handlers/thread-removal.ts
+deleted file mode 100644
+index 6a3f2d3..0000000
+--- a/server/utils/gateway/realtime/handlers/thread-removal.ts
++++ /dev/null
+@@ -1,60 +0,0 @@
+-import type { RealtimeClientMessage } from "~~/shared/types";
+-import { userConfigMutationService } from "../../config/user-config-mutation-service";
+-import { requireRecord } from "../../http/validation/common";
+-import { gatewayLog } from "../../logging";
+-import { threadBroker } from "../../runtime/broker";
+-import { threadRemovalEvents } from "../../runtime/thread-removal-events";
+-import { threadRuntimeStatusHub } from "../../runtime/thread-runtime-status-hub";
+-import { gatewayEventStore } from "../../state/gateway-events";
+-import { hostStore } from "../../state/hosts";
+-import { remoteHosts, requiredGatewayUserId } from "../../state/remote-hosts";
+-import { runtimeConfigStore } from "../../state/runtime-config";
+-import { threadMetadataStore } from "../../state/thread-metadata";
+-import { threadSnapshotStore } from "../../state/thread-snapshots";
+-import { threadTimelinePageStore } from "../../state/thread-timeline-pages";
+-import { sendRealtimePeerMessage, type RealtimePeer } from "../peer-state";
+-
+-export async function removeThread(
+-  peer: RealtimePeer,
+-  request: Extract<RealtimeClientMessage, { type: "thread.archive" | "thread.delete" }>,
+-) {
+-  const { hostId, threadId, requestId } = request;
+-  const host = requireRecord(hostStore.getWithSecret(hostId), "Host not found");
+-  const mode = request.type === "thread.archive" ? "archive" : "delete";
+-  const remoteKey = await threadBroker.removeThread(host, threadId, mode);
+-  if (remoteKey === null) {
+-    removeAliasProjection(hostId, threadId);
+-  } else {
+-    threadSnapshotStore.deleteThread(remoteKey, threadId);
+-    threadTimelinePageStore.deleteThread(remoteKey, threadId);
+-    gatewayEventStore.deleteThread(remoteKey, threadId);
+-    remoteHosts.forEachAlias(remoteKey, (aliasHostId) =>
+-      removeAliasProjection(aliasHostId, threadId),
+-    );
+-  }
+-  sendRealtimePeerMessage(peer, { type: "thread.removal.accepted", hostId, threadId, requestId });
+-}
+-
+-function removeAliasProjection(hostId: number, threadId: string) {
+-  const userId = requiredGatewayUserId();
+-  threadMetadataStore.delete(hostId, threadId);
+-  threadRuntimeStatusHub.publish(userId, { hostId, threadId, status: "idle", turnId: null });
+-  const pins = runtimeConfigStore.export().pinnedThreads;
+-  const remaining = pins.filter((pin) => pin.hostId !== hostId || pin.threadId !== threadId);
+-  if (remaining.length !== pins.length) {
+-    try {
+-      userConfigMutationService.commit(userId, () =>
+-        runtimeConfigStore.replacePinnedThreads(remaining),
+-      );
+-    } catch (error: unknown) {
+-      // Codex has already removed the thread. Still invalidate browser projections.
+-      gatewayLog("warn", "gateway", "failed to remove pin for removed thread", {
+-        userId,
+-        hostId,
+-        threadId,
+-        error: error instanceof Error ? error.message : String(error),
+-      });
+-    }
+-  }
+-  threadRemovalEvents.publish(userId, hostId, threadId);
+-}
+diff --git a/server/utils/gateway/realtime/handlers/turns.ts b/server/utils/gateway/realtime/handlers/turns.ts
+index 5bc368f..54cc461 100644
+--- a/server/utils/gateway/realtime/handlers/turns.ts
++++ b/server/utils/gateway/realtime/handlers/turns.ts
+@@ -7,11 +7,26 @@ import { sendRealtimePeerMessage, type RealtimePeer } from "../peer-state";
+ import { requireRecord } from "../../http/validation/common";
+ import { threadBroker } from "../../runtime/broker";
+ import { hostStore } from "../../state/hosts";
++import { recordNativeDelivery, receiptResult } from "../../../selfhost-delivery";
+ 
+ export async function startTurn(
+   peer: RealtimePeer,
+   request: Extract<RealtimeClientMessage, { type: "turn.start" }>,
+ ) {
++  if (request.deliveryId) {
++    const host = requireRecord(hostStore.getWithSecret(request.hostId), "Host not found");
++    const receipt = await recordNativeDelivery(host, request.threadId, request.deliveryId, "startNow", async () => {
++      const result = await startTurnFromRealtime({ ...request, clientUserMessageId: request.deliveryId });
++      return result.turn?.id === undefined ? null : String(result.turn.id);
++    });
++    sendRealtimePeerMessage(peer, {
++      type: "thread.delivery.state",
++      requestId: request.requestId,
++      hostId: host.id,
++      ...receiptResult(receipt),
++    });
++    return;
++  }
+   const result = await startTurnFromRealtime(request);
+   sendRealtimePeerMessage(peer, {
+     type: "turn.start.accepted",
+@@ -26,6 +41,20 @@ export async function steerTurn(
+   peer: RealtimePeer,
+   request: Extract<RealtimeClientMessage, { type: "turn.steer" }>,
+ ) {
++  if (request.deliveryId) {
++    const host = requireRecord(hostStore.getWithSecret(request.hostId), "Host not found");
++    const receipt = await recordNativeDelivery(host, request.threadId, request.deliveryId, "guide", async () => {
++      const result = await steerTurnFromRealtime({ ...request, clientUserMessageId: request.deliveryId });
++      return result.turnId ?? null;
++    });
++    sendRealtimePeerMessage(peer, {
++      type: "thread.delivery.state",
++      requestId: request.requestId,
++      hostId: host.id,
++      ...receiptResult(receipt),
++    });
++    return;
++  }
+   const result = await steerTurnFromRealtime(request);
+   sendRealtimePeerMessage(peer, {
+     type: "turn.steer.accepted",
+@@ -36,20 +65,6 @@ export async function steerTurn(
+   });
+ }
+ 
+-export async function compactThread(
+-  peer: RealtimePeer,
+-  request: Extract<RealtimeClientMessage, { type: "thread.compact.start" }>,
+-) {
+-  const host = requireRecord(hostStore.getWithSecret(request.hostId), "Host not found");
+-  await threadBroker.compactThread(host, request.threadId);
+-  sendRealtimePeerMessage(peer, {
+-    type: "thread.compact.accepted",
+-    requestId: request.requestId,
+-    hostId: request.hostId,
+-    threadId: request.threadId,
+-  });
+-}
+-
+ export async function interruptTurn(
+   peer: RealtimePeer,
+   request: Extract<RealtimeClientMessage, { type: "turn.interrupt" }>,
+diff --git a/server/utils/gateway/realtime/message-dispatcher.ts b/server/utils/gateway/realtime/message-dispatcher.ts
+index 2124221..e1172a8 100644
+--- a/server/utils/gateway/realtime/message-dispatcher.ts
++++ b/server/utils/gateway/realtime/message-dispatcher.ts
+@@ -40,6 +40,21 @@ export class RealtimeMessageDispatcher {
+ 
+   dispatch(peer: RealtimePeer, request: RealtimeClientMessage) {
+     return match(request)
++      .with({ type: "thread.delivery.query" }, (value) =>
++        this.dispatchEntry(peer, value, this.handlers[value.type]),
++      )
++      .with({ type: "thread.native.controls" }, (value) =>
++        this.dispatchEntry(peer, value, this.handlers[value.type]),
++      )
++      .with({ type: "thread.queue.add" }, (value) =>
++        this.dispatchEntry(peer, value, this.handlers[value.type]),
++      )
++      .with({ type: "thread.queue.delete" }, (value) =>
++        this.dispatchEntry(peer, value, this.handlers[value.type]),
++      )
++      .with({ type: "thread.native.compact" }, (value) =>
++        this.dispatchEntry(peer, value, this.handlers[value.type]),
++      )
+       .with({ type: "modelProvider.request" }, (value) =>
+         this.dispatchEntry(peer, value, this.handlers[value.type]),
+       )
+@@ -152,12 +167,6 @@ export class RealtimeMessageDispatcher {
+       .with({ type: "terminal.resize" }, (value) =>
+         this.dispatchEntry(peer, value, this.handlers[value.type]),
+       )
+-      .with({ type: "thread.archive" }, (value) =>
+-        this.dispatchEntry(peer, value, this.handlers[value.type]),
+-      )
+-      .with({ type: "thread.delete" }, (value) =>
+-        this.dispatchEntry(peer, value, this.handlers[value.type]),
+-      )
+       .with({ type: "thread.activate" }, (value) =>
+         this.dispatchEntry(peer, value, this.handlers[value.type]),
+       )
+@@ -197,9 +206,6 @@ export class RealtimeMessageDispatcher {
+       .with({ type: "thread.unsubscribe" }, (value) =>
+         this.dispatchEntry(peer, value, this.handlers[value.type]),
+       )
+-      .with({ type: "thread.compact.start" }, (value) =>
+-        this.dispatchEntry(peer, value, this.handlers[value.type]),
+-      )
+       .with({ type: "turn.interrupt" }, (value) =>
+         this.dispatchEntry(peer, value, this.handlers[value.type]),
+       )
+diff --git a/server/utils/gateway/realtime/message-handlers.ts b/server/utils/gateway/realtime/message-handlers.ts
+index dcb9ece..2d323e8 100644
+--- a/server/utils/gateway/realtime/message-handlers.ts
++++ b/server/utils/gateway/realtime/message-handlers.ts
+@@ -16,7 +16,6 @@ import {
+ import { clearThreadGoal, getThreadGoal, setThreadGoal } from "./handlers/thread-goals";
+ import { loadThreadTimelinePage } from "./handlers/thread-timeline";
+ import { readThreadItems, listThreadItems } from "./handlers/thread-items";
+-import { removeThread } from "./handlers/thread-removal";
+ import { forkThread } from "./handlers/thread-fork";
+ import { manageModelProvider } from "./handlers/model-providers";
+ import {
+@@ -27,7 +26,6 @@ import {
+   writeTerminalInput,
+ } from "./handlers/terminal";
+ import {
+-  compactThread,
+   interruptTurn,
+   ping,
+   respondToServerRequest,
+@@ -66,11 +64,22 @@ import {
+   removeThreadAttachment,
+ } from "./handlers/thread-attachments";
+ 
++import {
++  queryDelivery,
++  readControls,
++  addQueuedInput,
++  deleteQueuedInput,
++  startNativeCompaction,
++} from "./handlers/selfhost-delivery";
++
+ export const realtimeMessageDispatcher = new RealtimeMessageDispatcher({
++  "thread.delivery.query": queryDelivery,
++  "thread.native.controls": readControls,
++  "thread.queue.add": addQueuedInput,
++  "thread.queue.delete": deleteQueuedInput,
++  "thread.native.compact": startNativeCompaction,
+   "modelProvider.request": manageModelProvider,
+   "thread.fork": forkThread,
+-  "thread.archive": removeThread,
+-  "thread.delete": removeThread,
+   "thread.items.list": listThreadItems,
+   "auth.authenticate": { auth: "public", handler: authenticatePeer },
+   "host.lifecycle.subscribe": subscribeHostLifecycle,
+@@ -99,7 +108,6 @@ export const realtimeMessageDispatcher = new RealtimeMessageDispatcher({
+   "thread.goal.set": setThreadGoal,
+   "thread.goal.get": getThreadGoal,
+   "thread.goal.clear": clearThreadGoal,
+-  "thread.compact.start": compactThread,
+   "turn.start": startTurn,
+   "turn.steer": steerTurn,
+   "turn.interrupt": interruptTurn,
+diff --git a/server/utils/gateway/realtime/peer-state.ts b/server/utils/gateway/realtime/peer-state.ts
+index 81bedba..464644a 100644
+--- a/server/utils/gateway/realtime/peer-state.ts
++++ b/server/utils/gateway/realtime/peer-state.ts
+@@ -23,8 +23,8 @@ export interface RealtimePeerState {
+   terminalUnsubscribe?: () => void;
+   terminalOutputStream?: { dispose: () => void };
+   notificationUnsubscribe?: () => void;
++  catalogUnsubscribe?: () => void;
+   pinnedThreadsUnsubscribe?: () => void;
+-  threadRemovalUnsubscribe?: () => void;
+   threadSectionsUnsubscribe?: () => void;
+   threadRuntimeStatusUnsubscribe?: () => void;
+   browserPreviewUnsubscribe?: () => void;
+diff --git a/server/utils/gateway/realtime/server-request-response.ts b/server/utils/gateway/realtime/server-request-response.ts
+index 0ee7ae6..ff14e4a 100644
+--- a/server/utils/gateway/realtime/server-request-response.ts
++++ b/server/utils/gateway/realtime/server-request-response.ts
+@@ -3,7 +3,6 @@ import { requireRecord } from "../http/validation/common";
+ import { serverRequestResponseSchema } from "../http/validation/threads";
+ import { threadBroker } from "../runtime/broker";
+ import { hostStore } from "../state/hosts";
+-import { pendingServerRequests } from "../runtime/pending-server-requests";
+ 
+ export type RealtimeServerRequestResponseMessage = Extract<
+   RealtimeClientMessage,
+@@ -20,8 +19,8 @@ export async function respondToServerRequestFromRealtime(
+   const host = requireRecord(hostStore.getWithSecret(input.hostId), "Host not found");
+   await threadBroker.respondToServerRequest(host, input.threadId, {
+     requestId: input.requestId,
++    eventEpoch: input.eventEpoch,
+     result: input.result,
+     error: input.error,
+   });
+-  pendingServerRequests.resolve(input.hostId, input.threadId, input.requestId);
+ }
+diff --git a/server/utils/gateway/realtime/turn-start.ts b/server/utils/gateway/realtime/turn-start.ts
+index ffaf229..61f8351 100644
+--- a/server/utils/gateway/realtime/turn-start.ts
++++ b/server/utils/gateway/realtime/turn-start.ts
+@@ -3,17 +3,13 @@ import { requireRecord } from "../http/validation/common";
+ import { turnStartSchema } from "../http/validation/threads";
+ import { threadBroker } from "../runtime/broker";
+ import { hostStore } from "../state/hosts";
+-import {
+-  fileReferencesAdditionalContext,
+-  validateProjectFileReferences,
+-} from "../project-files/project-file-references";
++import { projectFileContext } from "../project-files/project-file-references";
+ 
+ export type RealtimeTurnStartMessage = Extract<RealtimeClientMessage, { type: "turn.start" }>;
+ 
+ export async function startTurnFromRealtime(message: RealtimeTurnStartMessage) {
+   const input = turnStartSchema.parse(message);
+   const host = requireRecord(hostStore.getWithSecret(input.hostId), "Host not found");
+-  const references = await validateProjectFileReferences(host, input.threadId, input.references);
+   return threadBroker.startTurn(host, input.threadId, {
+     text: input.text,
+     // Existing threads retain their app-server working directory. Directory selection applies
+@@ -23,9 +19,11 @@ export async function startTurnFromRealtime(message: RealtimeTurnStartMessage) {
+     effort: input.effort,
+     summary: input.summary,
+     approvalPolicy: input.approvalPolicy,
++    approvalsReviewer: input.approvalsReviewer,
++    sandboxPolicy: input.sandboxPolicy,
+     collaborationMode: input.collaborationMode,
+     images: input.images,
+     files: input.files,
+-    additionalContext: fileReferencesAdditionalContext(references),
++    additionalContext: await projectFileContext(host, input.threadId, input.references),
+   });
+ }
+diff --git a/server/utils/gateway/realtime/turn-steer.ts b/server/utils/gateway/realtime/turn-steer.ts
+index 7b44433..b4b536d 100644
+--- a/server/utils/gateway/realtime/turn-steer.ts
++++ b/server/utils/gateway/realtime/turn-steer.ts
+@@ -3,23 +3,19 @@ import { requireRecord } from "../http/validation/common";
+ import { turnSteerSchema } from "../http/validation/threads";
+ import { threadBroker } from "../runtime/broker";
+ import { hostStore } from "../state/hosts";
+-import {
+-  fileReferencesAdditionalContext,
+-  validateProjectFileReferences,
+-} from "../project-files/project-file-references";
++import { projectFileContext } from "../project-files/project-file-references";
+ 
+ export type RealtimeTurnSteerMessage = Extract<RealtimeClientMessage, { type: "turn.steer" }>;
+ 
+ export async function steerTurnFromRealtime(message: RealtimeTurnSteerMessage) {
+   const input = turnSteerSchema.parse(message);
+   const host = requireRecord(hostStore.getWithSecret(input.hostId), "Host not found");
+-  const references = await validateProjectFileReferences(host, input.threadId, input.references);
+   return threadBroker.steerTurn(host, input.threadId, {
+     text: input.text,
+     expectedTurnId: input.expectedTurnId,
+     clientUserMessageId: input.clientUserMessageId,
+     images: input.images,
+     files: input.files,
+-    additionalContext: fileReferencesAdditionalContext(references),
++    additionalContext: await projectFileContext(host, input.threadId, input.references),
+   });
+ }

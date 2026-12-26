@@ -231,12 +231,20 @@ export function prependNativeHistoryPage(
 export function threadName(t: Message) {
   return str(t.name) || str(t.title) || str(t.preview) || str(t.id);
 }
-export function nativeMode(m: unknown) {
-  return m === "yolo"
-    ? { approvalPolicy: "never", sandbox: "danger-full-access" }
-    : m === "guarded"
-      ? { approvalPolicy: "untrusted", sandbox: "workspace-write" }
-      : { approvalPolicy: "on-request", sandbox: "workspace-write" };
+export function nativeApprovalSettings(mode: unknown) {
+  if (mode === "yolo") return { approvalPolicy: "never" };
+  // Codex 0.180 的部分工作区默认自动审查。Web 确认模式下，审批请求仍需交给用户。
+  return {
+    approvalPolicy: mode === "guarded" ? "untrusted" : "on-request",
+    approvalsReviewer: "user",
+  };
+}
+
+export function nativeMode(mode: unknown) {
+  return {
+    ...nativeApprovalSettings(mode),
+    sandbox: mode === "yolo" ? "danger-full-access" : "workspace-write",
+  };
 }
 
 export function nativeSandboxPolicy(mode: unknown, current: Message) {

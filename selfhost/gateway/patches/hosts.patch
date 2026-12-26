@@ -1,0 +1,1092 @@
+diff --git a/server/utils/gateway/browser-preview/browser-preview-manager.ts b/server/utils/gateway/browser-preview/browser-preview-manager.ts
+index 642b4dc..f26e2dd 100644
+--- a/server/utils/gateway/browser-preview/browser-preview-manager.ts
++++ b/server/utils/gateway/browser-preview/browser-preview-manager.ts
+@@ -202,12 +202,15 @@ function previewHostname(userId: number, hostId: number, target: URL, sessionId:
+     .update(`${userId}:${hostId}:${target.origin}:${sessionId}`)
+     .digest("hex")
+     .slice(0, 32);
+-  const domain = trimmedOrFallback(process.env.BROWSER_PREVIEW_DOMAIN, "cloudawn.top");
++  const domain = process.env.BROWSER_PREVIEW_DOMAIN?.trim();
++  if (domain === undefined || domain === "")
++    throw new Error("Set BROWSER_PREVIEW_DOMAIN to your own preview domain first");
+   return `p-${digest}.${domain}`;
+ }
+ 
+ export function isBrowserPreviewHostname(hostname: string) {
+-  const domain = trimmedOrFallback(process.env.BROWSER_PREVIEW_DOMAIN, "cloudawn.top");
++  const domain = process.env.BROWSER_PREVIEW_DOMAIN?.trim();
++  if (domain === undefined || domain === "") return false;
+   return new RegExp(`^p-[0-9a-f]{32}\\.${escapeRegExp(domain)}$`, "i").test(hostname);
+ }
+ 
+diff --git a/server/utils/gateway/host-mfa/host-mfa-manager.ts b/server/utils/gateway/host-mfa/host-mfa-manager.ts
+index 322ad0b..7d56180 100644
+--- a/server/utils/gateway/host-mfa/host-mfa-manager.ts
++++ b/server/utils/gateway/host-mfa/host-mfa-manager.ts
+@@ -22,6 +22,7 @@ export class HostMfaManager {
+   private awaitedHosts = new Set<string>();
+   private detectedHosts = new Set<string>();
+   private connectionPermits = new Set<string>();
++  private pausedConnections = new Set<string>();
+ 
+   isMfaHost(userId: number, hostId: number): boolean {
+     return this.detectedHosts.has(`${userId}:${hostId}`);
+@@ -29,13 +30,25 @@ export class HostMfaManager {
+ 
+   canStartConnection(userId: number, hostId: number): boolean {
+     const key = `${userId}:${hostId}`;
+-    return !this.detectedHosts.has(key) || this.connectionPermits.has(key);
++    return !this.pausedConnections.has(key) &&
++      (!this.detectedHosts.has(key) || this.connectionPermits.has(key));
+   }
+ 
+   permitConnection(userId: number, hostId: number) {
++    this.pausedConnections.delete(`${userId}:${hostId}`);
+     this.connectionPermits.add(`${userId}:${hostId}`);
+   }
+ 
++  isConnectionPaused(userId: number, hostId: number) {
++    return this.pausedConnections.has(`${userId}:${hostId}`);
++  }
++
++  pauseConnection(userId: number, hostId: number) {
++    this.pausedConnections.add(`${userId}:${hostId}`);
++    this.revokeConnectionPermit(userId, hostId);
++    this.cancelMfa(userId, hostId);
++  }
++
+   revokeConnectionPermit(userId: number, hostId: number) {
+     this.connectionPermits.delete(`${userId}:${hostId}`);
+   }
+@@ -162,5 +175,6 @@ export class HostMfaManager {
+     this.awaitedHosts.delete(key);
+     this.detectedHosts.delete(key);
+     this.connectionPermits.delete(key);
++    this.pausedConnections.delete(key);
+   }
+ }
+diff --git a/server/utils/gateway/infra/codex/codex-daemon.ts b/server/utils/gateway/infra/codex/codex-daemon.ts
+index 9ebea80..0125d2c 100644
+--- a/server/utils/gateway/infra/codex/codex-daemon.ts
++++ b/server/utils/gateway/infra/codex/codex-daemon.ts
+@@ -59,6 +59,14 @@ export class CodexDaemon {
+       return { version: started.appServerVersion, updated: false };
+     }
+ 
++    if (process.env.CODEX_GATEWAY_MANAGE_CLI !== "1") {
++      if (isCodexVersionAtLeast(started.appServerVersion, SUPPORTED_CODEX_VERSION)) {
++        return { version: started.appServerVersion, updated: false };
++      }
++      throw new Error(
++        "Update the remote Codex app-server daemon to " + SUPPORTED_CODEX_VERSION + " or later",
++      );
++    }
+     beforeUpdate();
+     // CLI and daemon have independent package selections. Restarting after only replacing
+     // standalone/current can keep running the old daemon package. This official offline update
+diff --git a/server/utils/gateway/infra/codex/codex-runtime.ts b/server/utils/gateway/infra/codex/codex-runtime.ts
+index 4fcdef8..038dffc 100644
+--- a/server/utils/gateway/infra/codex/codex-runtime.ts
++++ b/server/utils/gateway/infra/codex/codex-runtime.ts
+@@ -48,7 +48,9 @@ export class CodexRuntimeService {
+       this.failedVersionChecks.delete(key);
+     }
+ 
+-    const check = this.checkAndUpgradeCodex(host)
++    const check: Promise<RemoteCodexVersionState> = this.checkAndUpgradeCodex(
++      host, () => this.versionChecks.get(key) === check,
++    )
+       .then((result) => {
+         if (this.versionChecks.get(key) === check) this.failedVersionChecks.delete(key);
+         return result;
+@@ -76,7 +78,10 @@ export class CodexRuntimeService {
+     return check;
+   }
+ 
+-  async checkAndUpgradeCodex(host: HostWithSecret): Promise<RemoteCodexVersionState> {
++  async checkAndUpgradeCodex(
++    host: HostWithSecret,
++    isCurrent = () => true,
++  ): Promise<RemoteCodexVersionState> {
+     try {
+       hostLifecycleBus.emit({
+         hostId: host.id,
+@@ -86,11 +91,14 @@ export class CodexRuntimeService {
+       });
+       return await this.upgradeWorkflow.ensure(host);
+     } catch (error) {
+-      hostLifecycleBus.emit({
+-        hostId: host.id,
+-        status: "failed",
+-        message: messageFromError(error),
+-      });
++      // 取消或更换主机已清除本次检查，旧错误不能覆盖重试中的新连接。
++      if (isCurrent()) {
++        hostLifecycleBus.emit({
++          hostId: host.id,
++          status: "failed",
++          message: messageFromError(error),
++        });
++      }
+       throw error;
+     }
+   }
+diff --git a/server/utils/gateway/infra/codex/codex-upgrade-workflow.ts b/server/utils/gateway/infra/codex/codex-upgrade-workflow.ts
+index e842a0f..12b0a4b 100644
+--- a/server/utils/gateway/infra/codex/codex-upgrade-workflow.ts
++++ b/server/utils/gateway/infra/codex/codex-upgrade-workflow.ts
+@@ -8,13 +8,6 @@ import type { CodexVersionChecker } from "./codex-version-checker";
+ import { codexUpgradeLog } from "./codex-upgrade-log";
+ import { hostUpgradeState } from "../../state/host-upgrades";
+ 
+-const externallyManagedCodexHosts = new Set(
+-  (process.env.CODEX_GATEWAY_EXTERNAL_CODEX_HOSTS ?? "")
+-    .split(",")
+-    .map((host) => host.trim().toLowerCase())
+-    .filter(Boolean),
+-);
+-
+ export class CodexUpgradeWorkflow {
+   private readonly coordinator = new CodexUpgradeCoordinator();
+ 
+@@ -33,22 +26,21 @@ export class CodexUpgradeWorkflow {
+       try {
+         const installed = await this.versionChecker.readVersionOrRecoverableMissing(host);
+         const beforeVersion = installed.version;
+-        const externallyManaged = externallyManagedCodexHosts.has(host.sshHost.toLowerCase());
+-        const supported = isCodexVersionAtLeast(beforeVersion, SUPPORTED_CODEX_VERSION);
+-        if (externallyManaged && !supported) {
+-          throw new Error(
+-            `${host.sshHost} requires a system-managed Codex ${SUPPORTED_CODEX_VERSION} or newer (found ${beforeVersion})`,
+-          );
+-        }
+         const installRequired =
+-          !externallyManaged &&
+-          (repair || installed.installationLayout !== "standalone" || !supported);
++          repair || !isCodexVersionAtLeast(beforeVersion, SUPPORTED_CODEX_VERSION);
+         let version = beforeVersion;
+         codexUpgradeLog("remote version inspected", host, {
+           observedVersion: beforeVersion,
+           installationLayout: installed.installationLayout,
+           targetVersion: SUPPORTED_CODEX_VERSION,
+         });
++        if (installRequired && process.env.CODEX_GATEWAY_MANAGE_CLI !== "1") {
++          throw new Error(
++            "Install or update the official Codex CLI on the remote host (minimum " +
++              SUPPORTED_CODEX_VERSION +
++              "), then reconnect",
++          );
++        }
+         if (installRequired) {
+           hostUpgradeState.begin(host, SUPPORTED_CODEX_VERSION);
+           hostLifecycleBus.emit({
+diff --git a/server/utils/gateway/infra/codex/codex-version.ts b/server/utils/gateway/infra/codex/codex-version.ts
+index a8e13a8..c55dd44 100644
+--- a/server/utils/gateway/infra/codex/codex-version.ts
++++ b/server/utils/gateway/infra/codex/codex-version.ts
+@@ -1,5 +1,5 @@
+-// This is the single version gate shared by remote install, upgrade and RPC client metadata.
+-export const SUPPORTED_CODEX_VERSION = "0.179.0";
++// 自托管继续兼容既有 SSH 主机，不能用上游的单版本安装目标拒绝通过协议验收的旧版。
++export const SUPPORTED_CODEX_VERSION = "0.170.0";
+ 
+ export interface ParsedCodexVersion {
+   raw: string;
+diff --git a/server/utils/gateway/infra/files/workspace-delete.ts b/server/utils/gateway/infra/files/workspace-delete.ts
+deleted file mode 100644
+index 193ed21..0000000
+--- a/server/utils/gateway/infra/files/workspace-delete.ts
++++ /dev/null
+@@ -1,61 +0,0 @@
+-import { posix } from "node:path";
+-import { createError } from "h3";
+-import { remoteLoginShellCommand } from "../ssh/remote-command";
+-import { shellQuote } from "../ssh/shell";
+-import type { SshConnectionPool } from "../ssh/ssh-connection";
+-import type { HostWithSecret } from "../ssh/ssh-types";
+-import { classifyRemoteDirectoryError } from "./remote-file-errors";
+-import { isWithinDirectory, realPathFor } from "./workspace-paths";
+-
+-export async function deleteWorkspaceDirectory(
+-  ssh: SshConnectionPool,
+-  host: HostWithSecret,
+-  projectPath: string,
+-  rootPath: string,
+-  path: string,
+-) {
+-  const root = posix.resolve(rootPath);
+-  const target = posix.resolve(path);
+-  if (target === root || !isWithinDirectory(root, target)) throw outsideWorkspace();
+-
+-  const parent = posix.dirname(target);
+-  const sftp = await ssh.sftp(host);
+-  const resolveDirectory = (directory: string) =>
+-    realPathFor(sftp, directory).catch((error: unknown) => {
+-      throw classifyRemoteDirectoryError(error, directory, directory);
+-    });
+-  const [realProject, realRoot, realParent] = await Promise.all([
+-    resolveDirectory(projectPath),
+-    resolveDirectory(root),
+-    resolveDirectory(parent),
+-  ]);
+-  if (!isWithinDirectory(realProject, realRoot) || !isWithinDirectory(realRoot, realParent)) {
+-    throw outsideWorkspace();
+-  }
+-
+-  // Pin the working directory before deleting by basename. rm handles recursion on the host
+-  // and removes symlinks as entries, avoiding a round trip per child and traversal through links.
+-  const entry = shellQuote(`./${posix.basename(target)}`);
+-  const command = `
+-cd -P ${shellQuote(realParent)} || exit 43
+-[ "$(pwd -P; printf .)" = ${shellQuote(`${realParent}\n.`)} ] || exit 43
+-if [ -L ${entry} ]; then exec rm -f -- ${entry}; fi
+-[ -d ${entry} ] || exit 44
+-exec rm -rf -- ${entry}
+-`;
+-  const result = await ssh.exec(host, remoteLoginShellCommand(command), { timeoutMs: 120_000 });
+-  if (result.code === 43) throw outsideWorkspace();
+-  if (result.code === 44) {
+-    throw createError({ statusCode: 404, statusMessage: "Remote folder no longer exists" });
+-  }
+-  if (result.code !== 0) {
+-    throw new Error(result.stderr.trim() || "Unable to delete remote folder");
+-  }
+-}
+-
+-function outsideWorkspace() {
+-  return createError({
+-    statusCode: 403,
+-    statusMessage: "Only folders inside the workspace can be deleted",
+-  });
+-}
+diff --git a/server/utils/gateway/infra/files/workspace-zip.ts b/server/utils/gateway/infra/files/workspace-zip.ts
+deleted file mode 100644
+index b6dedba..0000000
+--- a/server/utils/gateway/infra/files/workspace-zip.ts
++++ /dev/null
+@@ -1,132 +0,0 @@
+-import { posix } from "node:path";
+-import { addAbortSignal, Readable } from "node:stream";
+-import { Zip, ZipDeflate, ZipPassThrough } from "fflate";
+-import { createError } from "h3";
+-import type { FileEntryWithStats, SFTPWrapper } from "ssh2";
+-import { classifyRemoteDirectoryError } from "./remote-file-errors";
+-import { isWithinDirectory, realPathFor } from "./workspace-paths";
+-
+-const MAX_ZIP_ENTRIES = 10_000;
+-const MAX_ZIP_INPUT_BYTES = 2 * 1024 * 1024 * 1024;
+-
+-interface ZipEntry {
+-  path: string;
+-  name: string;
+-  directory: boolean;
+-}
+-
+-export async function openWorkspaceZip(
+-  sftp: SFTPWrapper,
+-  projectRoot: string,
+-  treeRoot: string,
+-  path: string,
+-  signal: AbortSignal,
+-) {
+-  const resolveDirectory = (input: string) =>
+-    realPathFor(sftp, input).catch((error: unknown) => {
+-      throw classifyRemoteDirectoryError(error, input, input);
+-    });
+-  const [project, root, folder] = await Promise.all([
+-    resolveDirectory(projectRoot),
+-    resolveDirectory(treeRoot),
+-    resolveDirectory(path),
+-  ]);
+-  if (!isWithinDirectory(project, root) || !isWithinDirectory(root, folder)) {
+-    throw outsideWorkspace();
+-  }
+-
+-  const entries: ZipEntry[] = [];
+-  let totalBytes = 0;
+-  function add(entry: ZipEntry, size: number) {
+-    totalBytes += size;
+-    if (entries.length >= MAX_ZIP_ENTRIES || totalBytes > MAX_ZIP_INPUT_BYTES) {
+-      throw zipTooLarge();
+-    }
+-    entries.push(entry);
+-  }
+-
+-  // Use the lstat-like attributes from SFTP readdir. Links and special files are omitted.
+-  async function visit(directory: string, name: string) {
+-    signal.throwIfAborted();
+-    if ((await realPathFor(sftp, directory)) !== directory) throw outsideWorkspace();
+-    add({ path: directory, name: `${name}/`, directory: true }, 0);
+-    for (const { filename, attrs } of await readDirectory(sftp, directory)) {
+-      if (filename === "." || filename === ".." || (!attrs.isDirectory() && !attrs.isFile())) {
+-        continue;
+-      }
+-      const child = posix.join(directory, zipPathPart(filename));
+-      const childName = `${name}/${filename}`;
+-      if (attrs.isDirectory()) await visit(child, childName);
+-      else add({ path: child, name: childName, directory: false }, attrs.size);
+-    }
+-  }
+-
+-  await visit(folder, zipPathPart(posix.basename(path) || "folder"));
+-  return Readable.from(zipEntries(sftp, entries, signal), { objectMode: false });
+-}
+-
+-async function* zipEntries(sftp: SFTPWrapper, entries: ZipEntry[], signal: AbortSignal) {
+-  const output: Uint8Array[] = [];
+-  const zip = new Zip((error, chunk) => {
+-    if (error) throw error;
+-    output.push(chunk);
+-  });
+-  let bytes = 0;
+-  try {
+-    for (const entry of entries) {
+-      signal.throwIfAborted();
+-      const member = entry.directory
+-        ? new ZipPassThrough(entry.name)
+-        : new ZipDeflate(entry.name, { level: 3 });
+-      zip.add(member);
+-      yield* output.splice(0);
+-      if (!entry.directory) {
+-        // Recheck the path immediately before opening it in case a parent or file became a link.
+-        if ((await realPathFor(sftp, entry.path)) !== entry.path) throw outsideWorkspace();
+-        const file = addAbortSignal(signal, sftp.createReadStream(entry.path));
+-        for await (const chunk of file as AsyncIterable<Uint8Array>) {
+-          bytes += chunk.length;
+-          if (bytes > MAX_ZIP_INPUT_BYTES) throw zipTooLarge();
+-          member.push(chunk);
+-          yield* output.splice(0);
+-        }
+-      }
+-      member.push(new Uint8Array(), true);
+-      yield* output.splice(0);
+-    }
+-    zip.end();
+-    yield* output.splice(0);
+-  } finally {
+-    zip.terminate();
+-  }
+-}
+-
+-function readDirectory(sftp: SFTPWrapper, path: string) {
+-  return new Promise<FileEntryWithStats[]>((resolve, reject) =>
+-    sftp.readdir(path, (error, entries) =>
+-      error ? reject(classifyRemoteDirectoryError(error, path, path)) : resolve(entries),
+-    ),
+-  );
+-}
+-
+-function zipPathPart(name: string) {
+-  // ZIP entry paths use forward slashes, and must not be interpreted as drive or parent paths.
+-  if (name === "" || name === "." || name === ".." || /[/:\\\0]/.test(name)) {
+-    throw createError({
+-      statusCode: 422,
+-      statusMessage: "Folder contains a name that cannot be stored safely in a ZIP",
+-    });
+-  }
+-  return name;
+-}
+-
+-export function outsideWorkspace() {
+-  return createError({ statusCode: 403, statusMessage: "Folder is outside the project" });
+-}
+-
+-function zipTooLarge() {
+-  return createError({
+-    statusCode: 413,
+-    statusMessage: "Folder ZIP is limited to 2 GiB and 10,000 entries",
+-  });
+-}
+diff --git a/server/utils/gateway/infra/rpc/shared-codex-client.ts b/server/utils/gateway/infra/rpc/shared-codex-client.ts
+index f4fc3fe..2248c8d 100644
+--- a/server/utils/gateway/infra/rpc/shared-codex-client.ts
++++ b/server/utils/gateway/infra/rpc/shared-codex-client.ts
+@@ -20,7 +20,7 @@ interface SharedConnection {
+   ready: Promise<void>;
+   members: Set<SharedCodexClient>;
+   subscriptions: Map<string, Set<SharedCodexClient>>;
+-  pendingRequests: Set<string | number>;
++  pendingRequests: Map<string | number, boolean>;
+   releaseTransport: () => void;
+ }
+ 
+@@ -112,7 +112,7 @@ export class SharedCodexClient extends EventEmitter<SharedClientEvents> {
+         ready: Promise.resolve(),
+         members: new Set(),
+         subscriptions: new Map(),
+-        pendingRequests: new Set(),
++        pendingRequests: new Map(),
+         releaseTransport: sshConnections.retainTransport(this.host),
+       };
+       connections.set(key, connection);
+@@ -121,7 +121,7 @@ export class SharedCodexClient extends EventEmitter<SharedClientEvents> {
+     }
+     // A physical reconnect starts a new cache namespace. No RPC observed messages during the
+     // offline gap, so old snapshots/replay must expire rather than masquerade as a live replica.
+-    remoteHosts.bind(this.host, `${key}:${connection.epoch}`, this);
++    remoteHosts.bind(this.host, `${key}:${connection.epoch}`, this, key);
+     this.connection = connection;
+     connection.members.add(this);
+     await connection.ready;
+@@ -194,14 +194,20 @@ export class SharedCodexClient extends EventEmitter<SharedClientEvents> {
+   }
+ 
+   respond(id: string | number, result: unknown) {
+-    const connection = this.requireConnection();
+-    if (connection.pendingRequests.delete(id)) connection.client.respond(id, result);
++    return this.submitServerResponse(id, (client) => client.respond(id, result));
+   }
+ 
+   respondError(id: string | number, code: number, message: string, data?: unknown) {
+-    const connection = this.requireConnection();
+-    if (connection.pendingRequests.delete(id))
+-      connection.client.respondError(id, code, message, data);
++    return this.submitServerResponse(id, (client) => client.respondError(id, code, message, data));
++  }
++
++  private submitServerResponse(id: string | number, send: (client: CodexRpcClient) => void) {
++    const { client, pendingRequests } = this.requireConnection();
++    if (pendingRequests.get(id) !== false) return false;
++    send(client);
++    // 原生 resolved 到达前保留已提交状态。同一个请求在 resume 重放时仍只能提交一次。
++    pendingRequests.set(id, true);
++    return true;
+   }
+ 
+   close() {
+@@ -270,10 +276,16 @@ export class SharedCodexClient extends EventEmitter<SharedClientEvents> {
+       }
+     });
+     connection.client.on("request", (message) => {
+-      if (message.id !== undefined) connection.pendingRequests.add(message.id);
++      if (message.id !== undefined && !connection.pendingRequests.has(message.id)) {
++        connection.pendingRequests.set(message.id, false);
++      }
+       for (const member of connection.members) {
+         member.inUserScope(() => member.emit("request", message));
+       }
++      // 无 Thread 的时钟查询由 Provider 同步应答，原生服务不会发 Thread resolved。
++      if (message.id !== undefined && message.method === "currentTime/read") {
++        connection.pendingRequests.delete(message.id);
++      }
+     });
+     connection.client.on("stderr", (text) => {
+       // A background-only alias may have no thread controller. Let every session route stderr;
+diff --git a/server/utils/gateway/infra/ssh/remote-command.ts b/server/utils/gateway/infra/ssh/remote-command.ts
+index bec5b21..1bee580 100644
+--- a/server/utils/gateway/infra/ssh/remote-command.ts
++++ b/server/utils/gateway/infra/ssh/remote-command.ts
+@@ -39,7 +39,6 @@ export function codexRemoteDaemonPayload(command: string) {
+   return codexRemotePayload(`
+ set -eu
+ cd "$HOME"
+-${ensureGatewayCodexConfigFeatureSnippet()}
+ exec "$CODEX_BIN" app-server daemon ${command}
+ `);
+ }
+@@ -67,7 +66,6 @@ fi
+ export function codexRemoteAppServerVerifyPayload() {
+   return codexRemotePayload(`
+ set -eu
+-${ensureGatewayCodexConfigFeatureSnippet()}
+ "$CODEX_BIN" --version
+ "$CODEX_BIN" app-server proxy --help >/dev/null
+ `);
+@@ -95,51 +93,3 @@ export function remoteLoginShellCommand(payload: string) {
+ 
+   return `sh -c ${shellQuote(wrapper)} sh ${shellQuote(payload)}`;
+ }
+-
+-function ensureGatewayCodexConfigFeatureSnippet() {
+-  return `
+-codex_home="\${CODEX_HOME:-$HOME/.codex}"
+-config_file="$codex_home/config.toml"
+-config_tmp="$config_file.$$.\${RANDOM:-0}.tmp"
+-mkdir -p "$codex_home"
+-touch "$config_file"
+-awk '
+-  BEGIN { in_features = 0; saw_features = 0; wrote_key = 0 }
+-  /^\\[features\\][[:space:]]*$/ {
+-    print
+-    in_features = 1
+-    saw_features = 1
+-    next
+-  }
+-  /^\\[/ {
+-    if (in_features && !wrote_key) {
+-      print "apply_patch_streaming_events = true"
+-      wrote_key = 1
+-    }
+-    in_features = 0
+-    print
+-    next
+-  }
+-  in_features && /^[[:space:]]*apply_patch_streaming_events[[:space:]]*=/ {
+-    if (!wrote_key) {
+-      print "apply_patch_streaming_events = true"
+-      wrote_key = 1
+-    }
+-    next
+-  }
+-  { print }
+-  END {
+-    if (in_features && !wrote_key) {
+-      print "apply_patch_streaming_events = true"
+-      wrote_key = 1
+-    }
+-    if (!saw_features) {
+-      print ""
+-      print "[features]"
+-      print "apply_patch_streaming_events = true"
+-    }
+-  }
+-' "$config_file" > "$config_tmp" && mv "$config_tmp" "$config_file"
+-true
+-`;
+-}
+diff --git a/server/utils/gateway/infra/ssh/ssh-config.ts b/server/utils/gateway/infra/ssh/ssh-config.ts
+index 3586576..aceb116 100644
+--- a/server/utils/gateway/infra/ssh/ssh-config.ts
++++ b/server/utils/gateway/infra/ssh/ssh-config.ts
+@@ -1,7 +1,10 @@
+ import { createHash } from "node:crypto";
+ import { existsSync, readFileSync } from "node:fs";
++import { readFile, realpath } from "node:fs/promises";
++import { once } from "node:events";
++import { Socket } from "node:net";
+ import { homedir } from "node:os";
+-import { join } from "node:path";
++import { isAbsolute, join, relative, resolve } from "node:path";
+ import { SocksClient } from "socks";
+ import type { HostWithSecret } from "./ssh-types";
+ 
+@@ -9,6 +12,16 @@ export function expandHome(path: string) {
+   return path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+ }
+ 
++export async function readSshPrivateKey(path: string) {
++  const root = await realpath(process.env.CODEX_GATEWAY_SSH_KEY_DIR ?? "/run/ssh-keys");
++  const key = await realpath(resolve(root, expandHome(path)));
++  const within = relative(root, key);
++  if (!within || within === ".." || within.startsWith("../") || isAbsolute(within)) {
++    throw new Error("SSH identity file must be inside the configured key directory");
++  }
++  return await readFile(key);
++}
++
+ export function resolveSshConfig(host: HostWithSecret) {
+   const configPath = join(homedir(), ".ssh", "config");
+   const result = {
+@@ -69,6 +82,12 @@ export function sshConnectionKey(
+   resolved: ReturnType<typeof resolveSshConfig>,
+ ) {
+   const secretFingerprint = createHash("sha256")
++    .update(host.hostKeyType ?? "ssh-ed25519")
++    .update("\0")
++    .update(host.hostKeyFingerprint ?? "")
++    .update("\0")
++    .update(host.passphrase ?? "")
++    .update("\0")
+     .update(host.authMode)
+     .update("\0")
+     .update(host.authMode === "password" ? (host.password ?? "") : "")
+@@ -114,23 +133,42 @@ export async function createProxySocket(options: {
+   proxy: NonNullable<ReturnType<typeof parseProxyUrl>>;
+   targetHost: string;
+   targetPort: number;
++  signal: AbortSignal;
+ }) {
+-  const { socket } = await SocksClient.createConnection({
+-    command: "connect",
+-    timeout: 10_000,
+-    proxy: {
+-      host: options.proxy.host,
+-      port: options.proxy.port,
+-      type: 5,
+-      userId: options.proxy.username === "" ? undefined : options.proxy.username,
+-      password: options.proxy.password === "" ? undefined : options.proxy.password,
+-    },
+-    destination: {
+-      host: options.targetHost,
+-      port: options.targetPort,
+-    },
+-  });
+-  return socket;
++  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(10_000)]);
++  signal.throwIfAborted();
++  const socket = new Socket();
++  const cancel = () => socket.destroy();
++  signal.addEventListener("abort", cancel, { once: true });
++  try {
++    const connected = once(socket, "connect", { signal });
++    socket.connect(options.proxy.port, options.proxy.host);
++    await connected;
++    const result = await SocksClient.createConnection({
++      command: "connect",
++      existing_socket: socket,
++      timeout: 10_000,
++      proxy: {
++        host: options.proxy.host,
++        port: options.proxy.port,
++        type: 5,
++        userId: options.proxy.username === "" ? undefined : options.proxy.username,
++        password: options.proxy.password === "" ? undefined : options.proxy.password,
++      },
++      destination: {
++        host: options.targetHost,
++        port: options.targetPort,
++      },
++    });
++    signal.throwIfAborted();
++    return result.socket;
++  } catch (error) {
++    socket.destroy();
++    signal.throwIfAborted();
++    throw error;
++  } finally {
++    signal.removeEventListener("abort", cancel);
++  }
+ }
+ 
+ function hostPatternMatches(pattern: string, host: string) {
+diff --git a/server/utils/gateway/infra/ssh/ssh-connect-retry.ts b/server/utils/gateway/infra/ssh/ssh-connect-retry.ts
+index 816466a..3deea27 100644
+--- a/server/utils/gateway/infra/ssh/ssh-connect-retry.ts
++++ b/server/utils/gateway/infra/ssh/ssh-connect-retry.ts
+@@ -1,4 +1,5 @@
+ import type { HostWithSecret } from "./ssh-types";
++import { setTimeout as delay } from "node:timers/promises";
+ import { gatewayLog } from "../../logging";
+ 
+ export const SSH_CONNECTION_CLOSED_BEFORE_READY = "SSH connection closed before ready";
+@@ -9,18 +10,21 @@ const CONNECT_RETRY_BASE_DELAY_MS = 500;
+ export async function withSshConnectRetries<T>(
+   host: HostWithSecret,
+   connectOnce: () => Promise<T>,
++  signal?: AbortSignal,
+ ) {
+   let lastError: unknown;
+   for (let attempt = 1; attempt <= CONNECT_ATTEMPTS; attempt += 1) {
++    signal?.throwIfAborted();
+     try {
+       return await connectOnce();
+     } catch (error) {
++      signal?.throwIfAborted();
+       lastError = error;
+       if (attempt >= CONNECT_ATTEMPTS || !isTransientSshConnectError(error)) {
+         throw error;
+       }
+       logSshConnectRetry(host, attempt, error);
+-      await delay(connectRetryDelay(attempt));
++      await delay(connectRetryDelay(attempt), undefined, { signal });
+     }
+   }
+   throw lastError;
+@@ -37,10 +41,6 @@ function connectRetryDelay(attempt: number) {
+   return CONNECT_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, attempt - 1);
+ }
+ 
+-async function delay(ms: number) {
+-  await new Promise((resolve) => setTimeout(resolve, ms));
+-}
+-
+ function logSshConnectRetry(host: HostWithSecret, attempt: number, error: unknown) {
+   gatewayLog("info", "gateway-ssh", "retrying transient SSH connect failure", {
+     hostId: host.id,
+diff --git a/server/utils/gateway/infra/ssh/ssh-connection.ts b/server/utils/gateway/infra/ssh/ssh-connection.ts
+index 1e8c14a..31c7393 100644
+--- a/server/utils/gateway/infra/ssh/ssh-connection.ts
++++ b/server/utils/gateway/infra/ssh/ssh-connection.ts
+@@ -1,13 +1,17 @@
+-import { readFileSync } from "node:fs";
+ import { StringDecoder } from "node:string_decoder";
+-import { Client, type ClientChannel, type SFTPWrapper } from "ssh2";
++import { Client, type ClientChannel, type Prompt, type SFTPWrapper } from "ssh2";
+ import type {
+   CommandResult,
+   DirectTcpChannelOptions,
+   HostWithSecret,
+   ShellOptions,
+ } from "./ssh-types";
+-import { createProxySocket, expandHome, resolveSshConfig, sshConnectionKey } from "./ssh-config";
++import {
++  createProxySocket,
++  readSshPrivateKey,
++  resolveSshConfig,
++  sshConnectionKey,
++} from "./ssh-config";
+ import { SSH_CONNECTION_CLOSED_BEFORE_READY, withSshConnectRetries } from "./ssh-connect-retry";
+ import { isConnectionLevelSshError } from "./ssh-errors";
+ import { SftpChannelPool } from "./ssh-sftp";
+@@ -16,8 +20,7 @@ import { currentGatewayUserId } from "../../state/memory";
+ import { EventEmitter } from "@posva/event-emitter";
+ import { SshBackgroundTaskScheduler } from "./ssh-background-tasks";
+ import { hostMfaManager } from "../../host-mfa/host-mfa-instance";
+-import { HOST_MFA_TIMEOUT_MS } from "../../host-mfa/host-mfa-manager";
+-import { verifySshHostKey } from "./ssh-host-trust";
++import { hostKeyAlgorithms, verifySshHostKey } from "./ssh-host-trust";
+ 
+ const SSH_READY_TIMEOUT_MS = 30_000;
+ const SSH_KEEPALIVE_INTERVAL_MS = 30_000;
+@@ -48,8 +51,16 @@ type SshConnectionPoolEvents = {
+   closed: { connectionKey: string };
+ };
+ 
++type SshAuthentication = {
++  request(instructions: string, prompts: Prompt[]): Promise<string[]>;
++  cancel(): void;
++};
++
++class SshMfaRequiredError extends Error {}
++
+ export class SshConnectionPool extends EventEmitter<SshConnectionPoolEvents> {
+   private clients = new Map<string, Promise<Client>>();
++  private handshakes = new Map<string, AbortController>();
+   private clientTokens = new Map<string, symbol>();
+   private serverFingerprints = new Map<string, string>();
+   private sftpChannels = new SftpChannelPool();
+@@ -64,12 +75,15 @@ export class SshConnectionPool extends EventEmitter<SshConnectionPoolEvents> {
+   connect(host: HostWithSecret): Promise<Client> {
+     const resolved = resolveSshConfig(host);
+     const key = this.connectionKeyFor(host);
++    const userId = currentGatewayUserId();
++    if (userId !== null && hostMfaManager.isConnectionPaused(userId, host.id)) {
++      throw new Error("SSH connection was canceled. Connect explicitly to retry.");
++    }
+     this.scopedHostKeys().set(host.id, key);
+ 
+     const existing = this.clients.get(key);
+     if (existing) return this.notifyReady(existing, host);
+ 
+-    const userId = currentGatewayUserId();
+     // All Gateway features converge on this pool. Enforcing the explicit MFA action here prevents
+     // file, model, Git, thread, and scheduled requests from creating a transport behind the user's
+     // back while still allowing them to reuse an authenticated connection already in the pool.
+@@ -78,18 +92,45 @@ export class SshConnectionPool extends EventEmitter<SshConnectionPoolEvents> {
+     }
+ 
+     const token = Symbol(key);
++    const attempt = new AbortController();
+     this.clientTokens.set(key, token);
+-    const promise = withSshConnectRetries(host, () =>
+-      this.connectOnce(host, resolved, key, token),
+-    ).catch((error) => {
+-      this.deleteClientIfCurrent(key, token);
+-      throw error;
+-    });
++    this.handshakes.set(key, attempt);
++    const authentication = userId === null ? undefined : {
++      request: (instructions: string, prompts: Prompt[]) =>
++        hostMfaManager.requestMfa(userId, host, instructions, prompts),
++      cancel: () => hostMfaManager.cancelMfa(userId, host.id),
++    };
++    const promise = withSshConnectRetries(host, async () => {
++      const client = await this.connectOnce(host, resolved, attempt.signal, (fingerprint) => {
++        this.serverFingerprints.set(key, fingerprint);
++      }, authentication);
++      client.once("end", () => this.deleteClientIfCurrent(key, token));
++      client.once("close", () => this.deleteClientIfCurrent(key, token));
++      return client;
++    }, attempt.signal)
++      .catch((error) => {
++        this.deleteClientIfCurrent(key, token);
++        throw error;
++      })
++      .finally(() => {
++        if (this.handshakes.get(key) === attempt) this.handshakes.delete(key);
++      });
+ 
+     this.clients.set(key, promise);
+     return this.notifyReady(promise, host);
+   }
+ 
++  async testAuthentication(host: HostWithSecret, signal: AbortSignal) {
++    try {
++      const client = await this.connectOnce(host, resolveSshConfig(host), signal);
++      client.end();
++      return "connected" as const;
++    } catch (error) {
++      if (error instanceof SshMfaRequiredError) return "mfaRequired" as const;
++      throw error;
++    }
++  }
++
+   async execIfConnected(host: HostWithSecret, command: string, options: ExecOptions = {}) {
+     const connection = this.clients.get(this.connectionKeyFor(host));
+     if (connection === undefined) return null;
+@@ -429,6 +470,9 @@ export class SshConnectionPool extends EventEmitter<SshConnectionPoolEvents> {
+     this.clients.delete(key);
+     this.clientTokens.delete(key);
+     this.serverFingerprints.delete(key);
++    const handshake = this.handshakes.get(key);
++    this.handshakes.delete(key);
++    handshake?.abort(new Error("SSH connection attempt was canceled"));
+     if (client !== undefined) this.emit("closed", { connectionKey: key });
+     void client?.then((connection) => connection.end()).catch(() => {});
+   }
+@@ -462,70 +506,70 @@ export class SshConnectionPool extends EventEmitter<SshConnectionPoolEvents> {
+   private async connectOnce(
+     host: HostWithSecret,
+     resolved: ReturnType<typeof resolveSshConfig>,
+-    key: string,
+-    token: symbol,
++    signal: AbortSignal,
++    onVerified?: (fingerprint: string) => void,
++    authentication?: SshAuthentication,
+   ) {
+-    const assertCurrentConnection = () => {
+-      if (this.clientTokens.get(key) !== token) {
+-        throw new Error("SSH connection attempt was superseded by Host reconfiguration");
+-      }
+-    };
+-    // The pool entry owns the whole retry sequence, not an individual socket. A Host removed
+-    // during backoff must not start another connection or publish a stale MFA challenge.
+-    assertCurrentConnection();
++    signal.throwIfAborted();
++    const privateKey = host.privateKey
++      ? Buffer.from(host.privateKey)
++      : resolved.privateKeyPath
++        ? await readSshPrivateKey(resolved.privateKeyPath)
++        : undefined;
++    signal.throwIfAborted();
+     const sock = resolved.proxy
+       ? await createProxySocket({
+           proxy: resolved.proxy,
+           targetHost: resolved.hostName,
+           targetPort: host.port ?? resolved.port,
++          signal,
+         })
+       : undefined;
+-    if (this.clientTokens.get(key) !== token) {
++    if (signal.aborted) {
+       sock?.destroy();
+-      assertCurrentConnection();
++      signal.throwIfAborted();
+     }
+     const client = new Client();
+     return await new Promise<Client>((resolve, reject) => {
+       let settled = false;
++      let prompted = false;
++      let timer: ReturnType<typeof setTimeout>;
++      const abort = () => fail(abortReason(signal));
++      const cleanup = () => {
++        clearTimeout(timer);
++        signal.removeEventListener("abort", abort);
++      };
+       const fail = (error: Error) => {
+         if (settled) {
+           return;
+         }
+         settled = true;
+-        if (mfaUserId !== null && this.clientTokens.get(key) === token) {
+-          // The SSH client can time out while waiting for the user's MFA answer. Remove the
+-          // pending request with the transport so a later code cannot target a dead socket.
+-          hostMfaManager.cancelMfa(mfaUserId, host.id);
+-        }
+-        // Keep the shared Promise and token while withSshConnectRetries owns the sequence.
+-        // Deleting them here invalidates every later attempt's MFA answer and lets other callers
+-        // create competing transports. The outer catch evicts the entry after the final failure.
++        cleanup();
++        if (prompted) authentication?.cancel();
+         sock?.destroy();
+-        client.end();
++        client.destroy();
+         reject(error);
+       };
+-
+-      // Capture the user scope at connection time for use in async MFA callbacks
+-      const mfaUserId = currentGatewayUserId();
++      // 旧的 ssh2 握手计时器把两分钟 MFA 等待也给了未响应的主机。
++      // 只在真正等用户回答时暂停握手计时，取消时立即销毁底层连接。
++      const startHandshakeDeadline = () => {
++        timer = setTimeout(() => fail(new Error("SSH handshake deadline exceeded")), SSH_READY_TIMEOUT_MS);
++      };
++      startHandshakeDeadline();
++      signal.addEventListener("abort", abort, { once: true });
+ 
+       client
+         .on("ready", () => {
+-          if (this.clientTokens.get(key) !== token) {
+-            fail(new Error("SSH connection attempt was superseded by Host reconfiguration"));
+-            return;
+-          }
++          if (settled) return;
+           settled = true;
+-          // Only an authenticated transport owns pool eviction on disconnect. Failed attempts
+-          // can emit end/close after a retry has started; those events must not evict that retry.
+-          client.once("end", () => this.deleteClientIfCurrent(key, token));
+-          client.once("close", () => this.deleteClientIfCurrent(key, token));
++          cleanup();
+           resolve(client);
+         })
+         .on("error", fail)
+         .on("end", () => fail(new Error(SSH_CONNECTION_CLOSED_BEFORE_READY)))
+         .on("close", () => fail(new Error(SSH_CONNECTION_CLOSED_BEFORE_READY)))
+-        .on("keyboard-interactive", (name, instructions, _lang, prompts, finish) => {
+-          if (settled || this.clientTokens.get(key) !== token) return;
++        .on("keyboard-interactive", (_name, instructions, _lang, prompts, finish) => {
++          if (settled) return;
+           // PAM may follow the actual verification-code challenge with an informational
+           // keyboard-interactive round that contains no prompts. It requires an empty response,
+           // not another user interaction; publishing it as MFA would leave the Host falsely
+@@ -534,29 +578,31 @@ export class SshConnectionPool extends EventEmitter<SshConnectionPoolEvents> {
+             finish([]);
+             return;
+           }
+-          if (mfaUserId === null) {
+-            // No authenticated user scope — fall back to empty answers, which will likely
+-            // cause authentication to fail so the client can retry with a different method.
+-            finish([]);
++          if (authentication === undefined) {
++            fail(new SshMfaRequiredError("SSH requires interactive authentication"));
+             return;
+           }
+-
+-          hostMfaManager
+-            .requestMfa(mfaUserId, host, instructions, prompts)
++          prompted = true;
++          clearTimeout(timer);
++          void authentication
++            .request(instructions, prompts)
+             .then((answers) => {
+-              if (settled || this.clientTokens.get(key) !== token) return;
++              if (settled) return;
++              prompted = false;
++              startHandshakeDeadline();
+               finish(answers);
+             })
+-            .catch(() => {
+-              // MFA timed out or was canceled — give empty answers so auth fails
+-              if (!settled && this.clientTokens.get(key) === token) finish([]);
+-            });
+-        })
+-        .connect({
++            .catch((error: Error) => fail(error));
++        });
++      try {
++        client.connect({
++          algorithms: { serverHostKey: hostKeyAlgorithms(host) },
++          passphrase: host.authMode === "privateKey" ? (host.passphrase ?? undefined) : undefined,
+           hostVerifier: (serverKey: Buffer) => {
+             try {
+-              assertCurrentConnection();
+-              this.serverFingerprints.set(key, verifySshHostKey(host, serverKey));
++              signal.throwIfAborted();
++              const fingerprint = verifySshHostKey(host, serverKey);
++              onVerified?.(fingerprint);
+               return true;
+             } catch (error: unknown) {
+               fail(error instanceof Error ? error : new Error("SSH host key verification failed"));
+@@ -569,22 +615,15 @@ export class SshConnectionPool extends EventEmitter<SshConnectionPoolEvents> {
+           port: sock ? undefined : (host.port ?? resolved.port),
+           agent: host.authMode === "agent" ? process.env.SSH_AUTH_SOCK : undefined,
+           password: host.authMode === "password" ? (host.password ?? undefined) : undefined,
+-          privateKey:
+-            host.privateKey !== null && host.privateKey !== undefined && host.privateKey !== ""
+-              ? Buffer.from(host.privateKey)
+-              : resolved.privateKeyPath !== null &&
+-                  resolved.privateKeyPath !== undefined &&
+-                  resolved.privateKeyPath !== ""
+-                ? readFileSync(expandHome(resolved.privateKeyPath))
+-                : undefined,
+-          // ssh2 keeps this timer running while keyboard-interactive waits for the MFA answer.
+-          // Include the user-input window or a valid challenge is misreported as a handshake
+-          // failure before the sidebar can finish authentication.
+-          readyTimeout: SSH_READY_TIMEOUT_MS + HOST_MFA_TIMEOUT_MS,
++          privateKey,
++          readyTimeout: 0,
+           keepaliveInterval: SSH_KEEPALIVE_INTERVAL_MS,
+           keepaliveCountMax: SSH_KEEPALIVE_COUNT_MAX,
+           tryKeyboard: true,
+         });
++      } catch (error) {
++        fail(error instanceof Error ? error : new Error("SSH client setup failed"));
++      }
+     });
+   }
+ 
+diff --git a/server/utils/gateway/infra/ssh/ssh-host-trust.ts b/server/utils/gateway/infra/ssh/ssh-host-trust.ts
+index ab970e1..15cca01 100644
+--- a/server/utils/gateway/infra/ssh/ssh-host-trust.ts
++++ b/server/utils/gateway/infra/ssh/ssh-host-trust.ts
+@@ -1,26 +1,58 @@
+-import { createHash } from "node:crypto";
+-import { gatewayDatabase } from "../../storage/database";
++import { createHash, createHmac } from "node:crypto";
++import type { ServerHostKeyAlgorithm } from "ssh2";
++import { existsSync, readFileSync } from "node:fs";
+ import type { HostWithSecret } from "./ssh-types";
+-import { sshEndpointIdentity } from "./ssh-identity";
++import { resolveSshConfig } from "./ssh-config";
+ 
+-/** Persistent trust-on-first-use, as with OpenSSH accept-new. Pin the server key during key
+- * exchange, before password/MFA authentication. A changed key fails closed, including after a
+- * Gateway restart. Endpoint trust includes the proxy tenant but not the SSH login credential. */
++// OpenSSH stores both RSA-SHA2 variants under the public key type "ssh-rsa".
++export function hostKeyAlgorithms(host: HostWithSecret): ServerHostKeyAlgorithm[] {
++  const type = host.hostKeyType ?? "ssh-ed25519";
++  return type === "ssh-rsa" ? ["rsa-sha2-512", "rsa-sha2-256"] : [type];
++}
++
++// Accept explicitly provisioned host keys only. A network scan is never a trust decision.
+ export function verifySshHostKey(host: HostWithSecret, key: Buffer) {
+-  const endpoint = sshEndpointIdentity(host);
+-  const fingerprint = createHash("sha256").update(key).digest("hex");
+-  const db = gatewayDatabase();
+-  db.prepare("INSERT OR IGNORE INTO ssh_host_keys (endpoint, fingerprint) VALUES (?, ?)").run(
+-    endpoint,
+-    fingerprint,
+-  );
+-  const trusted = db
+-    .prepare("SELECT fingerprint FROM ssh_host_keys WHERE endpoint = ?")
+-    .get(endpoint);
+-  if (trusted?.fingerprint !== fingerprint) {
+-    throw new Error(
+-      "SSH server host key changed; verify the remote server identity before reconnecting",
+-    );
++  const digest = createHash("sha256").update(key).digest();
++  const fingerprint = "SHA256:" + digest.toString("base64").replace(/=+$/, "");
++  if (host.hostKeyFingerprint != null && host.hostKeyFingerprint !== "") {
++    if (host.hostKeyFingerprint !== fingerprint) throw new Error("SSH host fingerprint mismatch");
++    return digest.toString("hex");
++  }
++  const path = process.env.CODEX_GATEWAY_KNOWN_HOSTS;
++  if (path === undefined || path === "" || !existsSync(path))
++    throw new Error("A verified SSH host fingerprint or a trusted known_hosts file is required");
++  const { hostName, port } = resolveSshConfig(host);
++  const endpoint = port === 22 ? hostName : `[${hostName}]:${port}`;
++  const expectedKey = key.toString("base64");
++  let found = false;
++  for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
++    const fields = line.trim().split(/\s+/);
++    const marker = fields[0]?.startsWith("@") === true ? fields.shift() : null;
++    const [hosts, algorithm, encoded] = fields;
++    if (
++      algorithm !== (host.hostKeyType ?? "ssh-ed25519") ||
++      encoded !== expectedKey ||
++      hosts === undefined ||
++      hosts === ""
++    )
++      continue;
++    const patterns = hosts.split(",");
++    if (patterns.some((entry) => entry.startsWith("!") && matchesHost(entry.slice(1), endpoint)))
++      continue;
++    if (!patterns.some((entry) => !entry.startsWith("!") && matchesHost(entry, endpoint))) continue;
++    if (marker === "@revoked") throw new Error("SSH host key has been revoked");
++    if (marker == null) found = true;
+   }
+-  return fingerprint;
++  if (!found)
++    throw new Error("SSH host key is missing or differs from the trusted known_hosts file");
++  return digest.toString("hex");
++}
++
++function matchesHost(entry: string, endpoint: string) {
++  if (!entry.startsWith("|1|")) return entry.toLowerCase() === endpoint.toLowerCase();
++  const [, , salt, expected] = entry.split("|");
++  if (salt === undefined || salt === "" || expected === undefined || expected === "") return false;
++  return (
++    createHmac("sha1", Buffer.from(salt, "base64")).update(endpoint).digest("base64") === expected
++  );
+ }

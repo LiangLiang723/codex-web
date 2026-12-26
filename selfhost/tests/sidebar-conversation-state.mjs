@@ -151,6 +151,10 @@ try {
   }), "none");
   assert.equal(deriveTaskLeadingIndicator({}, { phase: summary.phase }), "none");
 
+  next = conversation((snapshot) => snapshot.config.mode === "guarded");
+  assert.equal((await command("switchCollaborationMode", { mode: "guarded" })).status, "accepted");
+  assert.equal(payload.approvalsReviewer, "user");
+  await next;
   next = conversation((snapshot) => snapshot.config.mode === "yolo");
   assert.equal((await command("switchCollaborationMode", { mode: "yolo" })).status, "accepted");
   assert.equal(payload.approvalPolicy, "never");
@@ -168,6 +172,7 @@ try {
   assert.equal(payload.collaborationMode.settings.model, chosen.modelId);
   assert.equal(payload.collaborationMode.settings.reasoningEffort, "high");
   assert.equal(Object.hasOwn(payload, "sandboxPolicy"), false);
+  assert.equal(Object.hasOwn(payload, "approvalsReviewer"), false);
   await next;
 
   await bridge.handle("unsubscribeConversationV4", { subscriptionId: original.ack.subscriptionId });
@@ -239,7 +244,13 @@ try {
     followupMode: "guide", first: false,
   });
   assert.equal(sent[1].params.approvalPolicy, "untrusted");
+  assert.equal(sent[1].params.approvalsReviewer, "user");
   assert.equal(sent[1].params.sandboxPolicy.type, "workspaceWrite");
+  await submitNativeInput(offlineReopen, first.id, { mode: "build", text: "Review" }, randomUUID(), {
+    active: restarted, followupMode: "guide", first: false,
+  });
+  assert.equal(sent[2].params.approvalsReviewer, "user");
+  assert.equal(sent[2].params.sandboxPolicy, undefined);
   console.log("PASS native sidebar lifecycle, late initial input, thread settings and draft preferences");
 } finally {
   bridge?.dispose();

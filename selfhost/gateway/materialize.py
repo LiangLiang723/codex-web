@@ -41,14 +41,12 @@ def main():
         shutil.copy2(source/"LICENSE",dest/"LICENSE")
     if source_digest(dest) != pin["sourceSha256"]:
         raise SystemExit("Gateway source digest differs from the reviewed commit")
-    patches = [str(HERE / name) for name in ("secure-central.patch", "native-ui.patch", "workspace-avatar.patch", "native-thread-metadata.patch", "native-approvals.patch", "native-session-continuity.patch")]
-    patches.extend(str(path) for path in sorted((HERE / "fixes").glob("*.patch")))
+    # 各补丁按上游源文件分区，直接针对锁定原文生成。一次应用避免旧补丁链依赖中间版本。
+    patches = sorted((HERE / "patches").glob("*.patch"))
     # The destination may be inside the parent checkout. Git must apply paths relative
     # to the exported tree, even when that build directory is gitignored.
     env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(dest.parent)}
-    for patch in patches:
-        for flags in (["--check"], []):
-            subprocess.run(["git", "apply", "--no-index", *flags, patch], cwd=dest, env=env, check=True)
+    subprocess.run(["git", "apply", "--no-index", *patches], cwd=dest, env=env, check=True)
     if "A verified SSH host fingerprint" not in (dest / "server/utils/gateway/infra/ssh/ssh-host-trust.ts").read_text():
         raise RuntimeError("Strict host identity overlay was not applied")
     shutil.copytree(HERE / "overlay", dest / "server", dirs_exist_ok=True)

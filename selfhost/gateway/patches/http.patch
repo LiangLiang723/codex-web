@@ -1,0 +1,678 @@
+diff --git a/server/api/config/project-visibility.post.ts b/server/api/config/project-visibility.post.ts
+deleted file mode 100644
+index df95ec0..0000000
+--- a/server/api/config/project-visibility.post.ts
++++ /dev/null
+@@ -1,24 +0,0 @@
+-import { readValidatedBody } from "h3";
+-import { z } from "zod";
+-import { userConfigMutationService } from "../../utils/gateway/config/user-config-mutation-service";
+-import { defineGatewayConfigMutationHandler } from "../../utils/gateway/http/config-mutation";
+-import { projectVisibilitySchema } from "../../utils/gateway/http/validation/config";
+-import { requireRecord } from "../../utils/gateway/http/validation/common";
+-import { hostStore } from "../../utils/gateway/state/hosts";
+-import { currentGatewayMemoryState } from "../../utils/gateway/state/memory";
+-import { runtimeConfigStore } from "../../utils/gateway/state/runtime-config";
+-
+-const schema = projectVisibilitySchema.extend({ hidden: z.boolean() });
+-
+-export default defineGatewayConfigMutationHandler(async (event) => {
+-  const input = await readValidatedBody(event, (body) => schema.parse(body));
+-  requireRecord(hostStore.get(input.hostId), "Host not found");
+-  return userConfigMutationService.commit(event.context.auth!.user.id, () => {
+-    const state = currentGatewayMemoryState();
+-    state.hiddenProjects = state.hiddenProjects.filter(
+-      (project) => project.hostId !== input.hostId || project.cwd !== input.cwd,
+-    );
+-    if (input.hidden) state.hiddenProjects.push({ hostId: input.hostId, cwd: input.cwd });
+-    return runtimeConfigStore.export();
+-  });
+-});
+diff --git a/server/api/health.get.ts b/server/api/health.get.ts
+new file mode 100644
+index 0000000..a6d9751
+--- /dev/null
++++ b/server/api/health.get.ts
+@@ -0,0 +1 @@
++export default defineEventHandler(() => ({ status: "ok" }));
+diff --git a/server/api/projects/index.post.ts b/server/api/projects/index.post.ts
+index 4263c08..262498b 100644
+--- a/server/api/projects/index.post.ts
++++ b/server/api/projects/index.post.ts
+@@ -2,19 +2,14 @@ import { readValidatedBody } from "h3";
+ import { requireRecord } from "../../utils/gateway/http/validation/common";
+ import { projectCreateSchema } from "../../utils/gateway/http/validation/hosts-projects";
+ import { hostStore } from "../../utils/gateway/state/hosts";
+-import { projectStore } from "../../utils/gateway/state/projects";
+ import { userConfigMutationService } from "../../utils/gateway/config/user-config-mutation-service";
+-import { currentGatewayMemoryState } from "../../utils/gateway/state/memory";
+ import { defineGatewayConfigMutationHandler } from "../../utils/gateway/http/config-mutation";
++import { projectStore } from "../../utils/gateway/state/projects";
+ 
+ export default defineGatewayConfigMutationHandler(async (event) => {
+   const input = await readValidatedBody(event, (body) => projectCreateSchema.parse(body));
+   requireRecord(hostStore.get(input.hostId), "Host not found");
+-  return userConfigMutationService.commit(event.context.auth!.user.id, () => {
+-    const state = currentGatewayMemoryState();
+-    state.hiddenProjects = state.hiddenProjects.filter(
+-      (project) => project.hostId !== input.hostId || project.cwd !== input.remotePath,
+-    );
+-    return projectStore.create(input);
+-  });
++  return userConfigMutationService.commit(event.context.auth!.user.id, () =>
++    projectStore.save(input),
++  );
+ });
+diff --git a/server/api/remote/directories.delete.ts b/server/api/remote/directories.delete.ts
+deleted file mode 100644
+index 3bf7acf..0000000
+--- a/server/api/remote/directories.delete.ts
++++ /dev/null
+@@ -1,47 +0,0 @@
+-import { getValidatedQuery } from "h3";
+-import { z } from "zod";
+-import {
+-  defineGatewayEventHandler,
+-  hostLogContext,
+-  setGatewayRequestLogContext,
+-} from "../../utils/gateway/http/errors";
+-import { requireRecord } from "../../utils/gateway/http/validation/common";
+-import { deleteWorkspaceDirectory } from "../../utils/gateway/infra/files/workspace-delete";
+-import { isWithinDirectory } from "../../utils/gateway/infra/files/workspace-paths";
+-import { sshConnections } from "../../utils/gateway/infra/host-services";
+-import { hostStore } from "../../utils/gateway/state/hosts";
+-import { projectStore } from "../../utils/gateway/state/projects";
+-
+-const absolutePath = z
+-  .string()
+-  .startsWith("/")
+-  .refine((path) => !path.includes("\0"));
+-const querySchema = z.object({
+-  hostId: z.coerce.number().int().positive(),
+-  rootPath: absolutePath,
+-  path: absolutePath,
+-});
+-
+-export default defineGatewayEventHandler(async (event) => {
+-  const query = await getValidatedQuery(event, (body) => querySchema.parse(body));
+-  const host = requireRecord(hostStore.getWithSecret(query.hostId), "Host not found");
+-  setGatewayRequestLogContext(event, "remote/directories.delete", {
+-    ...hostLogContext(host),
+-    path: query.path,
+-  });
+-  const project = requireRecord(
+-    projectStore
+-      .list(host.id)
+-      .find((entry) => isWithinDirectory(entry.remotePath, query.rootPath)) ?? null,
+-    "Workspace not found",
+-  );
+-
+-  await deleteWorkspaceDirectory(
+-    sshConnections,
+-    host,
+-    project.remotePath,
+-    query.rootPath,
+-    query.path,
+-  );
+-  return { deleted: true as const };
+-});
+diff --git a/server/api/remote/folder-zip.get.ts b/server/api/remote/folder-zip.get.ts
+deleted file mode 100644
+index 950a96f..0000000
+--- a/server/api/remote/folder-zip.get.ts
++++ /dev/null
+@@ -1,59 +0,0 @@
+-import { posix } from "node:path";
+-import { pipeline } from "node:stream/promises";
+-import { getValidatedQuery, setResponseHeaders } from "h3";
+-import { z } from "zod";
+-import {
+-  defineGatewayEventHandler,
+-  hostLogContext,
+-  setGatewayRequestLogContext,
+-} from "../../utils/gateway/http/errors";
+-import { requireRecord } from "../../utils/gateway/http/validation/common";
+-import { remoteFileSchema } from "../../utils/gateway/http/validation/remote";
+-import { isWithinDirectory } from "../../utils/gateway/infra/files/workspace-paths";
+-import { openWorkspaceZip, outsideWorkspace } from "../../utils/gateway/infra/files/workspace-zip";
+-import { sshConnections } from "../../utils/gateway/infra/host-services";
+-import { hostStore } from "../../utils/gateway/state/hosts";
+-import { projectStore } from "../../utils/gateway/state/projects";
+-
+-const absolutePath = z.string().startsWith("/");
+-const querySchema = remoteFileSchema.extend({ path: absolutePath, rootPath: absolutePath });
+-
+-export default defineGatewayEventHandler(async (event) => {
+-  const query = await getValidatedQuery(event, (value) => querySchema.parse(value));
+-  const host = requireRecord(hostStore.getWithSecret(query.hostId), "Host not found");
+-  setGatewayRequestLogContext(event, "remote/folder-zip", {
+-    ...hostLogContext(host),
+-    path: query.path,
+-  });
+-
+-  const project = projectStore
+-    .list(host.id)
+-    .filter((project) => isWithinDirectory(project.remotePath, query.rootPath))
+-    .sort(
+-      (left, right) =>
+-        posix.normalize(right.remotePath).length - posix.normalize(left.remotePath).length,
+-    )[0];
+-  if (!project || !isWithinDirectory(query.rootPath, query.path)) throw outsideWorkspace();
+-
+-  const abort = new AbortController();
+-  event.node.res.once("close", () => abort.abort());
+-  const sftp = await sshConnections.sftp(host);
+-  const archive = await openWorkspaceZip(
+-    sftp,
+-    project.remotePath,
+-    query.rootPath,
+-    query.path,
+-    abort.signal,
+-  );
+-  setResponseHeaders(event, {
+-    "cache-control": "private, no-store",
+-    "content-disposition": "attachment",
+-    "content-type": "application/zip",
+-    "x-content-type-options": "nosniff",
+-  });
+-  await pipeline(archive, event.node.res, { signal: abort.signal }).catch((error: unknown) => {
+-    if (!(error instanceof Error && error.name === "AbortError" && abort.signal.aborted)) {
+-      throw error;
+-    }
+-  });
+-});
+diff --git a/server/api/threads/index.get.ts b/server/api/threads/index.get.ts
+index 39c4f9c..627126e 100644
+--- a/server/api/threads/index.get.ts
++++ b/server/api/threads/index.get.ts
+@@ -13,9 +13,13 @@ import { threadMetadataStore } from "../../utils/gateway/state/thread-metadata";
+ import { threadSnapshotStore } from "../../utils/gateway/state/thread-snapshots";
+ import { withAllThreadSources } from "../../utils/gateway/protocol/thread-list";
+ import { threadProjectDiscovery } from "../../utils/gateway/runtime/thread-project-discovery";
+-import type { AppServerThread, GatewayThread } from "~~/shared/types";
++import type { AppServerThread, GatewayThread, HostRecord } from "~~/shared/types";
++import type { ThreadListPage } from "../../utils/gateway/runtime/thread-catalog";
++import { readSelfhostThreadSummary } from "../../utils/selfhost-thread-summary";
+ import { trimmedOrNull } from "~~/shared/utils/strings";
+ import { gatewayThreadFromAppServer } from "../../utils/gateway/protocol/gateway-thread";
++import { unreadThreadMarkers } from "../../utils/selfhost-thread-organization";
++import { externalThreadActivity } from "../../utils/selfhost-thread-activity";
+ 
+ export default defineGatewayEventHandler(async (event) => {
+   const query = await getValidatedQuery(event, (body) => threadListSchema.parse(body));
+@@ -33,21 +37,29 @@ export default defineGatewayEventHandler(async (event) => {
+   });
+ 
+   const listParams = withAllThreadSources({
++    ...(query.archived !== undefined ? {archived:query.archived} : {}),
+     limit: query.limit,
+     cursor: trimmedOrNull(query.cursor),
+     cwd: trimmedOrNull(query.cwd) ?? undefined,
+     searchTerm: trimmedOrNull(query.searchTerm) ?? undefined,
+     useStateDbOnly: query.useRemoteStateIndexOnly ?? false,
++    ...(query.sortKey === undefined ? {} : { sortKey: query.sortKey }),
++    ...(query.includedThreadIds === undefined ? {} : { includedThreadIds: query.includedThreadIds }),
+   });
+-  const page = await threadBroker.listThreads(host, listParams);
+-  if (userId !== undefined && discoveryGeneration !== null) {
++  const page = await readThreadListPage(host, listParams);
++  if (!query.archived && userId !== undefined && discoveryGeneration !== null) {
+     const current = threadProjectDiscovery.indexPageIfCurrent(
+       userId,
+       host.id,
+       discoveryGeneration,
+       page,
+     );
+-    if (current && shouldDiscoverHostProjects(query)) {
++    if (
++      current &&
++      query.discoverProjects !== false &&
++      query.includedThreadIds === undefined &&
++      shouldDiscoverHostProjects(query)
++    ) {
+       threadProjectDiscovery.schedule(userId, host, page, listParams, discoveryGeneration);
+     }
+   }
+@@ -58,19 +70,53 @@ export default defineGatewayEventHandler(async (event) => {
+   const gatewayThreads = gatewayThreadsForList(
+     host.id,
+     page.data,
+-    threadSnapshotStore.listForHost(host.id).map((record) => record.snapshot.thread),
++    query.archived ? [] : threadSnapshotStore.listForHost(host.id).map(record => record.snapshot.thread)
++      .filter(thread =>
++        (!query.includedThreadIds || query.includedThreadIds.includes(thread.id)) &&
++        (query.archived === undefined || (!thread.path && !thread.preview && thread.turns.length === 0)),
++      ),
+     indexedThreads,
+     query.searchTerm ?? null,
++    query.sortKey,
+   );
+   // Directory groups describe Codex conversations, including history from a removed cwd.
+   // Listing them needs no SFTP existence check; actual file operations report their own errors.
++  const unread = unreadThreadMarkers(host, gatewayThreads.map((thread) => thread.id));
++  const externalRunning = query.archived ? undefined : externalThreadActivity(host);
+   return {
+     ...page,
+-    data: gatewayThreads,
++    data: gatewayThreads.map((thread) => ({
++      ...thread,
++      unreadAt: unread.get(thread.id),
++      ...(thread.status?.type === "notLoaded" && externalRunning?.has(thread.id)
++        ? { externalRunning: true }
++        : {}),
++    })),
+     projects,
+   };
+ });
+ 
++async function readThreadListPage(
++  host: HostRecord,
++  params: Record<string, unknown> & { includedThreadIds?: string[]; archived?: boolean; cwd?: string },
++): Promise<ThreadListPage> {
++  const page = await threadBroker.listThreads(host, params);
++  if (!params.includedThreadIds) return page;
++  const selected = new Set(params.includedThreadIds);
++  if (!page.nextCursor && page.data.every(thread => selected.has(thread.id))) return page;
++
++  // 0.170 忽略原生 ID 筛选字段。按选定 ID 查元数据和 rollout 归档位置，避免继续扫描索引。
++  const threads = await Promise.all(params.includedThreadIds.map(id => readSelfhostThreadSummary(host, id)));
++  return {
++    data: threads.filter((thread): thread is AppServerThread => {
++      if (!thread || (params.cwd && thread.cwd !== params.cwd)) return false;
++      const archived = thread.path?.split(/[\\/]/u).at(-2) === "archived_sessions";
++      return archived === (params.archived === true);
++    }),
++    nextCursor: null,
++  };
++}
++
+ function shouldDiscoverHostProjects(query: {
+   cwd?: string | null;
+   searchTerm?: string | null;
+@@ -89,6 +135,7 @@ function gatewayThreadsForList(
+   cachedThreads: AppServerThread[],
+   indexedThreads: ReturnType<typeof threadMetadataStore.list>,
+   searchTerm: string | null,
++  sortKey?: "created_at" | "updated_at" | "recency_at",
+ ) {
+   const metadataById = new Map(indexedThreads.map((thread) => [thread.id, thread]));
+   const threadsById = new Map(remoteThreads.map((thread) => [thread.id, thread]));
+@@ -113,9 +160,10 @@ function gatewayThreadsForList(
+         .filter((value): value is string => typeof value === "string")
+         .some((value) => String(value).toLowerCase().includes(normalizedSearch));
+     })
+-    .sort(
+-      (left, right) =>
+-        Number(right.recencyAt ?? right.updatedAt ?? 0) -
+-        Number(left.recencyAt ?? left.updatedAt ?? 0),
+-    ) satisfies GatewayThread[];
++    .sort((left, right) => {
++      if (sortKey === "created_at") return right.createdAt - left.createdAt || left.id.localeCompare(right.id);
++      if (sortKey === "updated_at") return right.updatedAt - left.updatedAt || left.id.localeCompare(right.id);
++      if (sortKey === "recency_at") return (right.recencyAt ?? right.createdAt) - (left.recencyAt ?? left.createdAt) || left.id.localeCompare(right.id);
++      return Number(right.recencyAt ?? right.updatedAt ?? 0) - Number(left.recencyAt ?? left.updatedAt ?? 0);
++    }) satisfies GatewayThread[];
+ }
+diff --git a/server/api/threads/settings.post.ts b/server/api/threads/settings.post.ts
+index 1f32dd3..9eeba57 100644
+--- a/server/api/threads/settings.post.ts
++++ b/server/api/threads/settings.post.ts
+@@ -6,18 +6,10 @@ import { threadSettingsUpdateSchema } from "../../utils/gateway/http/validation/
+ import { hostStore } from "../../utils/gateway/state/hosts";
+ 
+ export default defineGatewayEventHandler(async (event) => {
+-  const input = await readValidatedBody(event, (body) => threadSettingsUpdateSchema.parse(body));
+-  const host = requireRecord(hostStore.getWithSecret(input.hostId), "Host not found");
+-  return threadBroker.updateThreadSettings(host, input.threadId, {
+-    model: input.model,
+-    effort: input.effort,
+-    summary: input.summary,
+-    approvalPolicy: input.approvalPolicy,
+-    ...(input.approvalsReviewer !== undefined
+-      ? { approvalsReviewer: input.approvalsReviewer }
+-      : {}),
+-    sandboxPolicy: input.sandboxPolicy,
+-    collaborationMode: input.collaborationMode,
+-    ...(input.environments !== undefined ? { environments: input.environments } : {}),
+-  });
++  // 显式拼出未传字段会把 undefined 合进暖快照，导致仅改模型时丢掉原沙箱和审批设置。
++  const { hostId, threadId, ...changes } = await readValidatedBody(event, (body) =>
++    threadSettingsUpdateSchema.parse(body),
++  );
++  const host = requireRecord(hostStore.getWithSecret(hostId), "Host not found");
++  return threadBroker.updateThreadSettings(host, threadId, changes);
+ });
+diff --git a/server/middleware/auth.ts b/server/middleware/auth.ts
+index 20868b6..dc07cd2 100644
+--- a/server/middleware/auth.ts
++++ b/server/middleware/auth.ts
+@@ -1,11 +1,13 @@
+-import { defineEventHandler, getRequestURL } from "h3";
++import { defineEventHandler, getRequestURL, setResponseHeader } from "h3";
+ import { authenticateEvent } from "../utils/gateway/auth/context";
+ 
+-const PUBLIC_API_PATHS = new Set(["/api/auth/login", "/api/realtime"]);
++const PUBLIC_API_PATHS = new Set(["/api/auth/login", "/api/realtime", "/api/health"]);
+ 
+ export default defineEventHandler((event) => {
+   const path = getRequestURL(event).pathname;
+-  if (!path.startsWith("/api/") || PUBLIC_API_PATHS.has(path)) {
++  if (!path.startsWith("/api/")) return;
++  setResponseHeader(event, "Cache-Control", "no-store");
++  if (PUBLIC_API_PATHS.has(path)) {
+     return;
+   }
+   authenticateEvent(event);
+diff --git a/server/utils/gateway/http/errors.ts b/server/utils/gateway/http/errors.ts
+index 8b17a68..8efaa65 100644
+--- a/server/utils/gateway/http/errors.ts
++++ b/server/utils/gateway/http/errors.ts
+@@ -1,3 +1,4 @@
++import { ZodError } from "zod";
+ import { defineEventHandler, getRequestURL, setResponseStatus, type H3Event } from "h3";
+ import type { GatewayConfig, HostRecord } from "~~/shared/types";
+ import { normalizeNotificationSettings } from "~~/shared/config";
+@@ -106,8 +107,8 @@ export function runtimeConfigFromMemory(): GatewayConfig {
+       ...host,
+       hasPassword: Boolean(host.password),
+     })),
++    projects: state.savedProjects,
+     pinnedThreads: state.pinnedThreads,
+-    hiddenProjects: state.hiddenProjects,
+     notifications: normalizeNotificationSettings(state.notifications),
+   };
+ }
+@@ -195,6 +196,11 @@ export function publicErrorCode(error: unknown) {
+ }
+ 
+ export function publicErrorMessage(error: unknown) {
++  if (error instanceof ZodError) {
++    // 分页响应可能每行报同一个字段错误，只给浏览器必要的定位信息。
++    const field = error.issues[0]?.path.map(String).join(".");
++    return field ? "远程数据格式不兼容（" + field + "），请核对 Codex 版本。" : "远程数据格式不兼容，请核对 Codex 版本。";
++  }
+   if (isAppServerShuttingDownError(error)) {
+     return "Codex app-server is shutting down for an update or restart. Wait for it to reconnect before trying again.";
+   }
+diff --git a/server/utils/gateway/http/validation/config.ts b/server/utils/gateway/http/validation/config.ts
+index 01470aa..9d9b864 100644
+--- a/server/utils/gateway/http/validation/config.ts
++++ b/server/utils/gateway/http/validation/config.ts
+@@ -15,10 +15,6 @@ export const pinnedThreadSchema = z
+   })
+   .strict();
+ 
+-export const projectVisibilitySchema = z
+-  .object({ hostId: z.number().int().positive(), cwd: z.string().trim().min(1) })
+-  .strict();
+-
+ export const notificationSettingsSchema = z
+   .object({
+     webPush: z.object({ enabled: z.boolean() }).strict().default({ enabled: false }),
+@@ -47,6 +43,7 @@ export const gatewayConfigSchema = z
+         hostBaseSchema
+           .extend({
+             id: z.coerce.number().int().positive(),
++            hasPrivateKey: z.boolean().optional(),
+             hasPassword: z.boolean().optional(),
+             createdAt: z.string().optional(),
+             updatedAt: z.string().optional(),
+@@ -54,8 +51,20 @@ export const gatewayConfigSchema = z
+           .superRefine(validateHostProxy),
+       )
+       .default([]),
++    projects: z
++      .array(
++        z
++          .object({
++            hostId: z.number().int().positive(),
++            name: z.string().trim().min(1),
++            remotePath: z.string().trim().startsWith("/"),
++            createdAt: z.string(),
++            updatedAt: z.string(),
++          })
++          .strict(),
++      )
++      .default([]),
+     pinnedThreads: z.array(pinnedThreadSchema).default([]),
+-    hiddenProjects: z.array(projectVisibilitySchema).default([]),
+     notifications: notificationSettingsSchema.default({
+       webPush: { enabled: false },
+       bark: {
+@@ -73,7 +82,6 @@ export function parseGatewayConfig(body: unknown): GatewayConfig {
+   const timestamp = new Date().toISOString();
+   return {
+     version: 2,
+-    hiddenProjects: input.hiddenProjects,
+     hosts: input.hosts.map((host) => ({
+       id: host.id,
+       name: host.name.trim(),
+@@ -81,6 +89,10 @@ export function parseGatewayConfig(body: unknown): GatewayConfig {
+       username: trimmedOrNull(host.username),
+       port: host.port ?? null,
+       authMode: host.authMode,
++      hostKeyType: host.hostKeyType,
++      hostKeyFingerprint: host.hostKeyFingerprint ?? null,
++      passphrase: host.passphrase ?? null,
++      hasPrivateKey: Boolean(host.privateKey) || host.hasPrivateKey === true,
+       privateKeyPath: trimmedOrNull(host.privateKeyPath),
+       privateKey: host.privateKey ?? null,
+       password: host.password ?? null,
+@@ -90,6 +102,7 @@ export function parseGatewayConfig(body: unknown): GatewayConfig {
+       createdAt: host.createdAt ?? timestamp,
+       updatedAt: host.updatedAt ?? timestamp,
+     })),
++    projects: input.projects,
+     pinnedThreads: input.pinnedThreads.map((thread) => ({
+       hostId: thread.hostId,
+       threadId: thread.threadId.trim(),
+diff --git a/server/utils/gateway/http/validation/hosts-projects.ts b/server/utils/gateway/http/validation/hosts-projects.ts
+index 68d3a88..7ea62e2 100644
+--- a/server/utils/gateway/http/validation/hosts-projects.ts
++++ b/server/utils/gateway/http/validation/hosts-projects.ts
+@@ -1,8 +1,11 @@
++import { hostKeyTypes } from "~~/shared/types/records";
+ import { z } from "zod";
++import { workspaceAvatarSchema } from "../../../selfhost-avatar";
+ 
+ export const hostBaseSchema = z
+   .object({
+     name: z.string().trim().min(1),
++    avatar: workspaceAvatarSchema.optional(),
+     sshHost: z.string().trim().min(1),
+     username: z.string().trim().nullable().optional(),
+     port: z.preprocess(
+@@ -10,10 +13,18 @@ export const hostBaseSchema = z
+       z.coerce.number().int().min(1).max(65535).nullable().optional(),
+     ),
+     authMode: z.enum(["agent", "privateKey", "password"]).default("agent"),
++    hostKeyType: z.enum(hostKeyTypes).default("ssh-ed25519"),
++    hostKeyFingerprint: z
++      .string()
++      .trim()
++      .regex(/^SHA256:[A-Za-z0-9+/]{43}$/)
++      .nullable()
++      .optional(),
++    passphrase: z.string().max(4096).nullable().optional(),
+     privateKeyPath: z.string().trim().nullable().optional(),
+-    privateKey: z.string().nullable().optional(),
++    privateKey: z.string().max(65536).nullable().optional(),
+     password: z.string().nullable().optional(),
+-    proxyUrl: z.string().trim().nullable().optional().default("socks5h://127.0.0.1:7890"),
++    proxyUrl: z.string().trim().nullable().optional().default(null),
+   })
+   .strict();
+ 
+@@ -26,14 +37,14 @@ export function validateHostProxy(host: z.infer<typeof hostBaseSchema>, ctx: z.R
+     if (url.protocol !== "socks5:" && url.protocol !== "socks5h:") {
+       throw new Error("Unsupported proxy protocol");
+     }
+-    if (url.hostname === "" || url.port === "") {
++    if (url.hostname === "" || url.port === "" || url.username !== "" || url.password !== "") {
+       throw new Error("Proxy host and port are required");
+     }
+   } catch {
+     ctx.addIssue({
+       code: "custom",
+       path: ["proxyUrl"],
+-      message: "Proxy URL must look like socks5h://127.0.0.1:7890",
++      message: "Use a SOCKS5 host and port without embedded credentials",
+     });
+   }
+ }
+@@ -44,5 +55,5 @@ export const hostUpdateSchema = hostBaseSchema.superRefine(validateHostProxy);
+ export const projectCreateSchema = z.object({
+   hostId: z.coerce.number().int().positive(),
+   name: z.string().trim().min(1),
+-  remotePath: z.string().trim().min(1),
++  remotePath: z.string().trim().startsWith("/").max(4096),
+ });
+diff --git a/server/utils/gateway/http/validation/threads.ts b/server/utils/gateway/http/validation/threads.ts
+index c99efae..cb066dd 100644
+--- a/server/utils/gateway/http/validation/threads.ts
++++ b/server/utils/gateway/http/validation/threads.ts
+@@ -3,21 +3,27 @@ import { turnEnvironmentParamsSchema } from "~~/shared/environments";
+ import { INITIAL_TIMELINE_PAGE_LIMIT } from "~~/shared/config";
+ import { agentProviderIdSchema } from "~~/shared/agent/providers";
+ import { reasoningSummarySchema } from "~~/shared/reasoning-summary";
+-import {
+-  approvalsReviewerSchema,
+-  sandboxModeSchema,
+-  sandboxPolicySchema,
+-} from "~~/shared/permissions";
++import { approvalsReviewerSchema, sandboxModeSchema, sandboxPolicySchema } from "~~/shared/permissions";
+ import { uploadedFileSchema } from "~~/shared/runtime/uploaded-file";
+ 
+ export const threadListSchema = z.object({
++  archived: z.enum(["true","false"]).transform(value => value === "true").optional(),
+   hostId: z.coerce.number().int().positive(),
+   cwd: z.string().trim().nullable().optional(),
+   searchTerm: z.string().trim().nullable().optional(),
+   limit: z.coerce.number().int().min(1).max(100).default(30),
+   cursor: z.string().trim().nullable().optional(),
+   useRemoteStateIndexOnly: z.coerce.boolean().optional(),
+-});
++  sortKey: z.enum(["created_at", "updated_at", "recency_at"]).optional(),
++  discoverProjects: z.enum(["true", "false"]).transform(value => value === "true").optional(),
++  includedThreadIds: z.string()
++    .transform(value => [...new Set(value.split(",").map(id => id.trim()))])
++    .pipe(z.array(z.string().min(1).max(128)).min(1).max(100))
++    .optional(),
++}).refine(
++  query => query.includedThreadIds === undefined || (query.limit === 100 && !query.cursor),
++  "An includedThreadIds request reads one complete batch of up to 100 threads.",
++);
+ 
+ export const threadOpenSchema = z.object({
+   hostId: z.coerce.number().int().positive(),
+@@ -44,6 +50,7 @@ export const threadSettingFields = {
+   model: z.string().trim().nullable().optional(),
+   effort: z.string().trim().min(1).nullable().optional(),
+   summary: reasoningSummarySchema.nullable().optional(),
++  approvalsReviewer: approvalsReviewerSchema.optional(),
+   approvalPolicy: z.enum(["untrusted", "on-request", "never"]).nullable().optional(),
+ };
+ 
+@@ -81,8 +88,8 @@ export const threadStartSchema = z.object({
+   hostId: z.coerce.number().int().positive(),
+   cwd: z.string().trim().nullable().optional(),
+   provider: agentProviderIdSchema.optional(),
++  projectId: z.uuid().optional(),
+   ...threadSettingFields,
+-  approvalsReviewer: approvalsReviewerSchema.optional(),
+   sandbox: sandboxModeSchema.optional(),
+ });
+ 
+@@ -90,13 +97,13 @@ export const threadSettingsUpdateSchema = z.object({
+   hostId: z.coerce.number().int().positive(),
+   threadId: z.string().trim().min(1),
+   ...threadSettingFields,
+-  approvalsReviewer: approvalsReviewerSchema.optional(),
+   sandboxPolicy: sandboxPolicySchema.nullable().optional(),
+   collaborationMode: collaborationModeSchema,
+   environments: z.array(turnEnvironmentParamsSchema).nullable().optional(),
+ });
+ 
+ export const turnStartSchema = z.object({
++  sandboxPolicy: sandboxPolicySchema.optional(),
+   hostId: z.coerce.number().int().positive(),
+   threadId: z.string().trim().min(1),
+   text: z.string().trim().default(""),
+@@ -106,7 +113,7 @@ export const turnStartSchema = z.object({
+   collaborationMode: collaborationModeSchema,
+   images: z.array(imageInputSchema).default([]),
+   files: z.array(uploadedFileSchema).default([]),
+-  references: z.array(fileReferenceSchema).max(10).default([]),
++  references: z.array(fileReferenceSchema).max(10).optional(),
+ });
+ 
+ export const turnSteerSchema = z.object({
+@@ -117,7 +124,7 @@ export const turnSteerSchema = z.object({
+   clientUserMessageId: z.string().trim().nullable().optional(),
+   images: z.array(imageInputSchema).default([]),
+   files: z.array(uploadedFileSchema).default([]),
+-  references: z.array(fileReferenceSchema).max(10).default([]),
++  references: z.array(fileReferenceSchema).max(10).optional(),
+ });
+ 
+ export const turnInterruptSchema = z.object({
+@@ -128,6 +135,7 @@ export const turnInterruptSchema = z.object({
+ 
+ export const serverRequestResponseSchema = z
+   .object({
++    eventEpoch: z.string().min(1),
+     hostId: z.coerce.number().int().positive(),
+     threadId: z.string().trim().min(1),
+     requestId: z.union([z.string().trim().min(1), z.number().int()]),
+diff --git a/server/utils/gateway/notifications/web-push/delivery.ts b/server/utils/gateway/notifications/web-push/delivery.ts
+index 081e2a8..1b1b11d 100644
+--- a/server/utils/gateway/notifications/web-push/delivery.ts
++++ b/server/utils/gateway/notifications/web-push/delivery.ts
+@@ -1,4 +1,4 @@
+-import { sendNotification, WebPushError } from "web-push";
++import webPush from "web-push";
+ import { createHash } from "node:crypto";
+ import type { ServerNotification } from "~~/shared/types";
+ import type { WebPushPayload } from "~~/shared/notifications/web-push";
+@@ -17,8 +17,11 @@ export async function deliverWebPushNotification(notification: ServerNotificatio
+   const results = await Promise.all(
+     subscriptions.map(async (subscription) => {
+       try {
+-        await sendNotification(subscription, payload, {
+-          vapidDetails: { subject: "https://codex.cloudawn.top", ...keys },
++        await webPush.sendNotification(subscription, payload, {
++          vapidDetails: {
++            subject: process.env.WEB_PUSH_SUBJECT ?? "mailto:admin@localhost",
++            ...keys,
++          },
+           TTL: 60 * 60,
+           timeout: 10_000,
+           urgency: "normal",
+@@ -29,7 +32,7 @@ export async function deliverWebPushNotification(notification: ServerNotificatio
+         });
+         return true;
+       } catch (error) {
+-        const status = error instanceof WebPushError ? error.statusCode : null;
++        const status = error instanceof webPush.WebPushError ? error.statusCode : null;
+         if (status === 404 || status === 410)
+           removeWebPushSubscription(userId, subscription.endpoint);
+         // Push errors contain the subscription URL and body. Log only the status, never that
+diff --git a/server/utils/gateway/notifications/web-push/subscriptions.ts b/server/utils/gateway/notifications/web-push/subscriptions.ts
+index 3b3e924..5dc6268 100644
+--- a/server/utils/gateway/notifications/web-push/subscriptions.ts
++++ b/server/utils/gateway/notifications/web-push/subscriptions.ts
+@@ -1,4 +1,4 @@
+-import { generateVAPIDKeys } from "web-push";
++import webPush from "web-push";
+ import { z } from "zod";
+ import { gatewayDatabase } from "../../storage/database";
+ import { decryptJson, encryptJson, hashToken } from "../../storage/crypto";
+@@ -15,7 +15,7 @@ export function webPushKeys() {
+   if (row !== undefined) return vapidKeysSchema.parse(decryptJson(String(row.encrypted_keys)));
+   // VAPID identity must survive container rebuilds. Generating a key per process invalidates
+   // existing browser subscriptions; use the same encrypted SQLite persistence as host secrets.
+-  const keys = generateVAPIDKeys();
++  const keys = webPush.generateVAPIDKeys();
+   db.prepare("INSERT INTO web_push_keys (id, encrypted_keys) VALUES (1, ?)").run(encryptJson(keys));
+   return keys;
+ }

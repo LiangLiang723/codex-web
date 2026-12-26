@@ -4,7 +4,7 @@
 
 ## Docker Compose 部署
 
-首次克隆本仓库时使用 Git 的 `--recurse-submodules` 参数。源码归档已经包含 Gateway 子模块。中心服务器需要能访问目标 SSH 主机。远端需要 Git、Node.js 和已登录的官方 Codex CLI。版本专项覆盖远端 CLI `0.170.0` 与 `0.172.0`，配套协议使用 `codex app-server daemon` 和 `codex app-server proxy`。
+首次克隆本仓库时使用 Git 的 `--recurse-submodules` 参数。源码归档已经包含 Gateway 子模块。中心服务器需要能访问目标 SSH 主机。远端需要 Git、Node.js 和已登录的官方 Codex CLI。版本专项覆盖远端 CLI `0.170.0`、`0.172.0` 和 `0.180.0`，配套协议使用 `codex app-server daemon` 和 `codex app-server proxy`。
 
 ```sh
 git submodule update --init --recursive

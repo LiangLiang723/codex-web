@@ -9,8 +9,8 @@
   "codex-gateway": {
     "url": "https://github.com/yunhaoli24/codex-gateway.git",
     "ref": "refs/heads/main",
-    "commit": "76200537c19f0c4075153c1458667a07e804db6c",
+    "commit": "fa1cd2b66c8f7e55a93a5bfac9b7beeb6de5c6c2",
     "path": "upstream/codex-gateway",
-    "sourceSha256": "823a30d7c38c26339bdd974aa9ca37d43915065681a4c5124bcfa56b8711d144"
+    "sourceSha256": "9611435d07c3c2fe039d5ccdec310530169dad26b03d45870631ba574fc59022"
   }
 }

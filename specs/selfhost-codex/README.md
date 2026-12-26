@@ -1,5 +1,38 @@
 # Self-hosted SSH Codex
 
+## 多版本 App Server 与网关升级
+
+Web 服务兼容由 SSH 主机自行维护的 Codex 0.170.0 起的已验证版本。更新 Gateway 不自动安装或重启主机上的 CLI。会话、审批、上下文和轮次归远端 Codex 所有。中心校验协议并保存按认证远端隔离的投影。浏览器不根据版本号推测模型或权限。
+
+- 旧版 Turn 可省略 `clientTurnId`，新版可返回字符串或 null。原生 `id` 仍是轮次身份。历史、实时响应和回放校验相同的已消费字段。仅在 `thread/turns/list` 剥离未消费的分页元数据，保留原生游标。对照 [0.180.0 Turn](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/typescript/v2/Turn.ts) 和 [ThreadListTurn](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/typescript/v2/ThreadListTurn.ts)。
+- 在 Web 明确选择需要审批的模式时，创建、切换和以该模式发起新轮次都显式要求 `approvalsReviewer=user`。保留已有沙箱限制，沿用远端管理策略。只改模型或计划、排队、引导均不修改审批人，未指定模式时不代选。设置更新只合并本次实际提交的字段，成功通知优先于旧请求回包。
+- 自动化发起的受限任务也由用户审批，沿用已登记并重新核对的远端和目录。定时任务不能自行放宽审批。
+- `turn/start` 和 `turn/steer` 未带项目引用时省略 `additionalContext`，显式空引用列表才传空对象清除，非空引用先通过 SSH 路径检查。见 [原生 TurnStartParams](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/typescript/v2/TurnStartParams.ts)。
+- 仅在原生删除成功或收到删除通知后，按已认证的远端和原生 Thread 清理快照、重放事件及分页缓存，取消该会话尚未完成的激活和订阅。通知与回包重复到达的效果相同。旧主机回执不能清除新主机的同名会话。保留自托管的删除确认、运行中保护及唯一写入入口，不引入上游另一套删除、压缩或目录写操作。
+
+```mermaid
+sequenceDiagram
+  participant W as 桌面或手机 Web
+  participant G as Gateway
+  participant C as SSH 主机的 Codex
+  W->>G: 会话命令和显式设置
+  G->>C: 校验身份及字段，按原生 Thread 串行提交
+  C-->>G: 原生响应或事件
+  G-->>W: 当前订阅事件，重连按世代读快照及缺口
+  W->>G: 确认删除空闲会话
+  G->>C: 核对主机和会话后请求删除
+  C-->>G: 删除通知或成功响应
+  G->>G: 清理同一远端缓存与对应订阅
+  G-->>W: 刷新账号下对应主机目录
+```
+
+| 场景 | 验收 |
+| --- | --- |
+| SH-CLI-MIXED | 将真实 CLI 的开轮、完成、重启读取和历史分页结果送入发布网关的解析器。覆盖省略及包含客户端轮次 ID 的版本，拒绝非法 ID。 |
+| SH-EXPLICIT-SETTINGS | 切换审批、模型和计划时其他设置保持不变。普通发送和引导保留外部客户端上下文，显式空引用可清除。 |
+| SH-DELETE-CACHE | 同一 Thread 在两个已认证远端有分页和订阅。删除一端时仅该远端失效，重复清理无副作用。 |
+| SH-GATEWAY-BUILD | 从锁定 SHA 和内容摘要校验 Gateway，每个上游源文件最多由一份补丁修改。源码目录和归档构建得到相同结果。 |
+
 Codex Web provides the Web interface for desktop and phone. The authenticated central service owns host definitions, trusted SSH host keys, project navigation and browser event fan-out. The selected SSH account owns its Codex process, files, Git work tree, PTYs and persistent native Threads.
 
 ```mermaid
