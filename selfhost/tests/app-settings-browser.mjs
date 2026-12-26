@@ -274,7 +274,9 @@ async function verify(page, origin) {
   await extensions.getByTestId("codex-app-drive").waitFor();
   assert.equal(await selectedCategory.getAttribute("data-testid"), "workspace-extensions-apps");
   await extensions.getByRole("button", { name: "使用 Drive", exact: true }).click();
-  await page.locator('[contenteditable="true"] [data-mention-id="app:drive"]').waitFor();
+  const prefill = page.locator('[contenteditable="true"] [data-mention-id="app:drive"]');
+  await prefill.waitFor();
+  assert.equal(await prefill.count(), 1);
   if (page.viewportSize().width < 600) {
     await page
       .locator('[data-mobile-page="chat"]')

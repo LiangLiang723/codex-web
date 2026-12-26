@@ -1289,7 +1289,24 @@ function ConversationComposerImpl({
       scopeToken: composerDraftScopeToken,
     };
 
-    const draft = transferredDraft ?? readPublishedComposerDraft();
+    const published = readPublishedComposerDraft();
+    // SSH 目录校验期间仍可输入。同项目再次新建只更新聚焦版本，不能用校验前的空快照
+    // 覆盖编辑器里还没自动保存的字。跨会话、切项目和带预填的草稿沿用各自的恢复流程。
+    if (
+      selfHostedBuild &&
+      !targetChanged &&
+      previousTarget.scopeToken !== composerDraftScopeToken &&
+      draftScopeId.startsWith(V4_DRAFT_SCOPE_ROOT) &&
+      !published.text &&
+      !activeSubmissionDraftTransactionRef.current
+    ) {
+      const current = snapshotDraftOfEditor();
+      if (current.text) {
+        transferredDraft = current;
+        updateComposerContent(current);
+      }
+    }
+    const draft = transferredDraft ?? published;
     const restoreDraftInto = (api: LexicalChatInputHandle) => {
       // Composer 跨会话复用时，恢复正文也曾推入同一 undo 栈，留下旧会话内容。
       // 在新 scope 回填前断开旧历史；晋升沿用 token，项目解绑沿用正文，都不结束编辑周期。
@@ -1315,15 +1332,26 @@ function ConversationComposerImpl({
       );
     };
     let unsubscribeSettled: (() => void) | null = null;
+    const scheduledRevision = contentRevisionRef.current;
+    // 复用编辑器还留着 A 的正文时，不能先把保存目标改为 B 再等一帧。
+    // 已就绪的跨 scope 编辑器在子编辑器 API 就绪后同步恢复正文和 Undo；首次挂载仍沿用恢复帧。
+    const restoreSynchronously =
+      editorDraftScopeTokenRef.current !== composerDraftScopeToken && Boolean(inputApiRef.current);
     const applyDraft = () => {
       const api = inputApiRef.current;
-      if (api) restoreDraftInto(api);
+      // Bug 根因：输入框已可编辑，但旧草稿在下一帧才回填，晚到的空草稿会覆盖新输入。
+      // 沿用正文版本号使旧恢复作废；当前输入继续由编辑器和原保存链路持有。
+      const editedSinceScheduled =
+        editorDraftScopeTokenRef.current === composerDraftScopeToken &&
+        contentRevisionRef.current !== scheduledRevision;
+      if (api && !editedSinceScheduled) restoreDraftInto(api);
       // 与草稿正文同一帧显示编辑态顶部内容（见 editPresentationReady）；输入框未就绪时
       // 没有正文可等，也必须放行，否则编辑态状态条（含「取消」）不会出现。
       if (isComposerEditScopeId(draftScopeId)) {
-        flushSync(() => setAppliedDraftScopeId(draftScopeId));
+        if (restoreSynchronously) setAppliedDraftScopeId(draftScopeId);
+        else flushSync(() => setAppliedDraftScopeId(draftScopeId));
       }
-      if (!api) return;
+      if (!api || editedSinceScheduled) return;
       // Bug 根因（R3A-B-07）：ACK 丢失时传输先 reject，提交正文被恢复回草稿；随即断连让
       // SessionPane 连同本组件卸载，闭包里的结算订阅一起消失。重连重挂后正文从草稿回填，
       // 权威 projection 到达却无人清空，用户再点发送就重复归属。这里在回填后向模块级账本
@@ -1350,8 +1378,8 @@ function ConversationComposerImpl({
       // 草稿恢复后把光标交还输入框（切会话/切草稿/挂载）；连接中会话待可编辑后兑现。
       requestComposerFocus();
     };
-    // Lexical root 可能晚一帧就绪；draft 恢复排到下一帧（与旧 initialValue 回填同款时序）。
-    if (typeof requestAnimationFrame === "function") {
+    // 首次挂载时 Lexical root 可能晚一帧就绪。
+    if (!restoreSynchronously && typeof requestAnimationFrame === "function") {
       const frame = requestAnimationFrame(applyDraft);
       return () => {
         cancelAnimationFrame(frame);

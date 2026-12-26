@@ -30,6 +30,7 @@ import {
 export function useRootPlatformEffects({
   initialWorkspaceAbsPath,
   initialWorkspaceIdentity,
+  initialWorkspaceProjectId,
   initialWorkspacePurpose,
   initialTaskId,
   initialTaskDraft,
@@ -59,6 +60,7 @@ export function useRootPlatformEffects({
   isRestoringOAuthSession,
 }: {
   initialWorkspaceAbsPath?: string;
+  initialWorkspaceProjectId?: string;
   initialWorkspaceIdentity?: string;
   initialWorkspacePurpose?: import("@zcode/shared").WorkspacePurpose;
   initialTaskId?: string;
@@ -142,7 +144,9 @@ export function useRootPlatformEffects({
       );
       // 手机重建 Root 时 bridge 只有地址；项目意图随已有浏览器草稿恢复，先于 prewarm。
       const savedDraft =
-        clientMode === "web-remote-replayable" && !initialTaskId && !initialTaskDraft
+        (clientMode === "web-remote-replayable" || initialWorkspaceProjectId) &&
+        !initialTaskId &&
+        !initialTaskDraft
           ? readV4ComposerDraft(
               initialWorkspaceAbsPath,
               initialWorkspaceIdentity,
@@ -152,6 +156,10 @@ export function useRootPlatformEffects({
           : null;
       const draftIntent =
         initialTaskDraft ??
+        // 旧版空白工作区也写过 projectId=null。只在没有正文和已选项目时采用目录默认值。
+        (initialWorkspaceProjectId && !savedDraft && !savedScope?.projectId
+          ? { projectId: initialWorkspaceProjectId }
+          : undefined) ??
         (savedScope
           ? { projectId: savedScope.projectId, taskGroupId: savedDraft?.taskGroupId }
           : undefined) ??
@@ -195,6 +203,7 @@ export function useRootPlatformEffects({
     clientMode,
     initialWorkspaceAbsPath,
     initialWorkspaceIdentity,
+    initialWorkspaceProjectId,
     initialWorkspacePurpose,
     setIsBootstrappingInitialWorkspace,
     startDraftInWorkspace,

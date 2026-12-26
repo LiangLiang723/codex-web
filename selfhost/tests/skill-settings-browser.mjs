@@ -200,7 +200,7 @@ async function verify(page, origin, rpc, nativePluginSkill, systemSkill) {
   };
   const skills = async () => {
     await showTaskHome();
-    await page.getByTestId("task-settings-button").click();
+    await page.getByTestId("task-settings-button").and(page.getByRole("button", { name: "Settings", exact: true })).click();
     await page.locator('[data-settings-section-nav="skill"]').click();
   };
   const onPath = (path) => page.locator(`[data-skill-path="${path}"]`);
@@ -236,7 +236,10 @@ async function verify(page, origin, rpc, nativePluginSkill, systemSkill) {
   const userScope = scopeMenu.getByTestId("plugin-settings-scope-user-option");
   const scopeProjects = scopeMenu.getByTestId(/^plugin-settings-scope-option-/u);
   const openScope = async () => {
+    // 上次菜单的退出动画仍保留搜索结果，等它卸载后再打开新的项目列表。
+    await scopeMenu.waitFor({ state: "detached" });
     await activate(scope);
+    await scopeMenu.and(page.locator('[data-state="open"]')).waitFor();
     await userScope.waitFor();
     assert.equal(await scopeMenu.locator('[data-scope-projects-trigger="true"]').count(), 0);
   };

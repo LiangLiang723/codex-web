@@ -359,9 +359,9 @@ async function verify(page, origin) {
   await restrictedCard.getByTestId("plugin-store-install").and(page.locator(":disabled")).waitFor();
   await page.getByTestId("plugin-store-manage-open").click();
   await accountRow.getByTestId("plugin-settings-use").click();
-  await page
-    .locator(`[contenteditable="true"] [data-mention-id="plugin:${account.pluginId}"]`)
-    .waitFor();
+  const prefill = page.locator(`[contenteditable="true"] [data-mention-id="plugin:${account.pluginId}"]`);
+  await prefill.waitFor();
+  assert.equal(await prefill.count(), 1);
   assert.deepEqual(turnStarts, []);
   assert.deepEqual(pageErrors, []);
 }

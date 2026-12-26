@@ -489,6 +489,10 @@ function Workbench({
   );
   if (!host || !cwd || !opened) return withConnectionFeedback(renderCatalog(false));
   const services = opened.services;
+  // 桌面在点击新建前已有可编辑的输入框。首屏使用同一主机登记的项目，避免快速输入先写入未归类草稿。
+  const initialProject = catalog?.projects.find(
+    (item) => item.hostId === host.id && item.remotePath === cwd,
+  );
   const switcher: NonNullable<Parameters<typeof Root>[0]["webRemoteControlWorkspaceSwitcher"]> = {
     deviceNavigation: { deviceName: host.name, chooseOtherDevice: manage },
     async listWorkspaces() {
@@ -527,6 +531,7 @@ function Workbench({
         services={services}
         platform={platform}
         initialWorkspaceAbsPath={cwd}
+        initialWorkspaceProjectId={initialProject?.id ?? initialProject?.remotePath}
         onOpenProjectDraft={openProjectDraft}
         initialTaskDraft={draftHandoff?.identity === identity ? draftHandoff?.draft : undefined}
         initialTaskId={thread}

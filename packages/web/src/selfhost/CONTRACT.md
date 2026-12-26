@@ -2,6 +2,8 @@
 
 浏览器向同源中心服务登录，选择账号拥有的 SSH 主机和远程绝对目录，再由 openWorkspace 装配 ZCode 的 RemoteServiceAccess。模型和历史以选中主机的 Codex app-server 为准。真实 Thread ID 同时用于浏览器地址和会话操作。关闭浏览器只注销订阅。添加、编辑主机及项目由服务端持久化，响应不包含 SSH 私钥和口令。
 
+在无会话的 SSH 路由上，工作台只用同一主机目录中已核对的项目作为 Root 初始草稿的默认项目。显式交接优先，其次恢复该命名空间内的已有归属和正文。切换项目与打开原生会话沿用各自的导航流程。
+
 Web 入口是 index.ts。协议类型位于 contract.ts，运行模块位于本目录。公共界面继续由 ZCode Root 提供。
 
 浏览器的持久化凭据是 `selfhost.auth`。登录恢复先读取[账号状态](../../../../specs/selfhost-codex/account-browser-state.md)，再装配共享 UI 的状态适配器。网关拥有账号设置、可恢复布局、草稿和客户端恢复线索的持久记录。窗口一次性意图只在当前页面消费。

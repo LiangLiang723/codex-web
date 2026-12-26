@@ -9,7 +9,7 @@ import { waitForBrowserStateWrite } from "./fixtures/browser-state.mjs";
 const cwd = "/state-fixture";
 const hostId = 4;
 const host = { id: hostId, name: "State fixture", sshHost: "fixture", port: 22, username: "test", authMode: "agent" };
-const project = { hostId, name: "State fixture", remotePath: cwd };
+const project = { id: "state-project", hostId, name: "State fixture", remotePath: cwd };
 const model = { id: "fixture", model: "fixture", displayName: "Fixture", isDefault: true };
 const route = "/?host=4&cwd=%2Fstate-fixture";
 const themeKey = "zcode-theme";
@@ -134,7 +134,14 @@ async function verify(browser, origin) {
     await desktop.keyboard.insertText(draft);
     await desktopEditor.blur();
     await savedDraft;
+    const savedKeys = Object.keys(firstAccount).filter((key) =>
+      key.startsWith("zcode-v4-composer-project-drafts:") && firstAccount[key].includes(draft),
+    );
+    assert.equal(savedKeys.length, 1);
+    assert.equal(JSON.parse(firstAccount[savedKeys[0]]).scopes.__draft__.projectId, project.id);
+    await desktopEditor.getByText(draft, { exact: true }).waitFor();
 
+    await desktop.getByTestId("task-new-button").click();
     await install(mobile, origin, "second-session-same-account");
     await mobile.goto(origin + route);
     await openSettings(mobile, "conversationPet");
@@ -143,6 +150,7 @@ async function verify(browser, origin) {
     await assertBrowserStorage(mobile, "second-session-same-account");
     const mobileEditor = await openDraft(mobile, origin);
     await mobileEditor.getByText(draft, { exact: true }).waitFor();
+    await desktopEditor.getByText(draft, { exact: true }).waitFor();
 
     await install(other, origin, "other", localState, false);
     await other.goto(origin + route);
