@@ -9,6 +9,12 @@ import { defineConfig, loadEnv } from "vite";
 import { parse as parseYaml } from "yaml";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import {
+  resolveBigModelApiOrigin,
+  resolveRuntimeZCodeEndpointOrigin,
+  resolveZaiOAuthClientId,
+  resolveZaiOAuthOrigin,
+} from "@zcode/shared/zcodeEndpoint";
 import { pdfJsCMapsPlugin } from "../ui/vite/pdfJsCMapsPlugin.js";
 import { thirdPartyNoticesVitePlugin } from "../../scripts/third-party-notices.mjs";
 import { resolveRemoteFrontendVersion } from "./vite/remoteFrontendVersion.mjs";
@@ -24,6 +30,18 @@ const fontAwesomePrefixes = { solid: "fas", regular: "far", brands: "fab" } as c
 
 function resolveZCodeEnv(value: string | undefined): "test" | "production" {
   return value?.trim().toLowerCase() === "production" ? "production" : "test";
+}
+
+// 自托管只使用本地网关。普通 Web 构建仍需上游公开的登录参数，不能将整个环境传入浏览器。
+function remoteWebDefines(env: Record<string, string | undefined>) {
+  const origin = JSON.stringify(resolveRuntimeZCodeEndpointOrigin(env));
+  return {
+    "import.meta.env.VITE_ZCODE_BASE_URL": origin,
+    "import.meta.env.VITE_ZCODE_ENDPOINT_ORIGIN": origin,
+    "import.meta.env.VITE_ZAI_OAUTH_CLIENT_ID": JSON.stringify(resolveZaiOAuthClientId(env)),
+    "import.meta.env.VITE_ZAI_OAUTH_ORIGIN": JSON.stringify(resolveZaiOAuthOrigin(env)),
+    "import.meta.env.VITE_BIGMODEL_OAUTH_ORIGIN": JSON.stringify(resolveBigModelApiOrigin(env)),
+  };
 }
 
 export default defineConfig(({ mode, command }) => {
@@ -203,6 +221,7 @@ export default defineConfig(({ mode, command }) => {
       __ZCODE_MIN_COMPATIBLE_VERSION__: JSON.stringify(minCompatibleVersion),
       __ZCODE_COMMIT__: JSON.stringify(env.ZCODE_COMMIT || "unknown"),
       __ZCODE_ENV__: JSON.stringify(zcodeEnv),
+      ...(mode === "selfhost" ? {} : remoteWebDefines({ ...env, ZCODE_ENV: zcodeEnv })),
     },
     build: {
       // 生产不在浏览器产物暴露 sourceMappingURL，避免客户端侧还原业务源码。

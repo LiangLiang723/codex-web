@@ -61,6 +61,20 @@ describe("web Vite config", () => {
     );
   });
 
+  it("自托管构建保持本地网关登录，不注入普通远控授权配置", async () => {
+    vi.stubEnv("ZCODE_ENV", "production");
+    const webRoot = resolve(import.meta.dirname, "..");
+    const result = await loadConfigFromFile(
+      { command: "build", mode: "selfhost", isPreview: false, isSsrBuild: false },
+      resolve(webRoot, "vite.config.ts"),
+      webRoot,
+      "silent",
+    );
+    expect(result?.config.define?.__ZCODE_SELFHOST__).toBe("true");
+    const keys = Object.keys(result?.config.define ?? {});
+    expect(keys.filter((key) => /^import\.meta\.env\.VITE_(ZAI|BIGMODEL|ZCODE)_/.test(key))).toEqual([]);
+  });
+
   it("显式 ZCODE_ENV=production 时注入生产 ZAI OAuth 和 API 链接", async () => {
     vi.stubEnv("ZCODE_ENV", "production");
     const webRoot = resolve(import.meta.dirname, "..");
