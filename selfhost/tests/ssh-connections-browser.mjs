@@ -92,6 +92,11 @@ async function verifyDesktopHeader(page, open, previousChat) {
 
 async function verify(page, origin) {
   page.setDefaultTimeout(20000);
+  const iconRequests = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.includes("selfhost-workspace-icons"))
+      iconRequests.push(request.url());
+  });
   const drafts = [];
   const commands = [];
   const errors = [];
@@ -259,10 +264,16 @@ async function verify(page, origin) {
   await auth.selectOption("password");
   await form.getByLabel("SSH 密码", { exact: true }).fill("fixture-password");
   await button(form, "外观").click();
+  assert.equal(iconRequests.length, 0, "Opening SSH appearance must not load the icon index");
   await button(form, "浏览图标").click();
   const search = form.getByRole("searchbox", { name: "搜索图标" });
   await search.fill("fab fa-docker");
   await form.getByRole("radio", { name: "Docker", exact: true }).waitFor();
+  await button(form, "浏览图标").click();
+  await search.waitFor({ state: "hidden" });
+  await button(form, "浏览图标").click();
+  assert.equal(await search.inputValue(), "fab fa-docker");
+  assert.equal(iconRequests.length, 1, "Reopening the picker must reuse the first index");
   await search.press("Enter");
   const preview = form.locator('[data-workspace-avatar="docker"]').first();
   const glyph = preview.locator("i.fab.fa-docker");

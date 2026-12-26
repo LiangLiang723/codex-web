@@ -1,5 +1,5 @@
 import { useId, useMemo, useRef, useState } from "react";
-import { useZCodeIntl } from "@zcode/ui";
+import { useZCodeIntl } from "@zcode/ui/i18n";
 import { Button } from "@zcode/ui/button";
 import { Input } from "@zcode/ui/input";
 import {
@@ -7,7 +7,6 @@ import {
   parseWorkspaceAvatar,
   legacyWorkspaceIcons,
 } from "@zcode/ui/workspace-avatar";
-import workspaceIcons from "virtual:selfhost-workspace-icons";
 
 async function thumbnail(file: File) {
   if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 4 * 1024 * 1024)
@@ -117,10 +116,16 @@ const preferredOrder = new Map(
     "fab fa-github",
   ].map((icon, index) => [icon, index]),
 );
-const orderedIcons = workspaceIcons.toSorted(
-  ([a], [b]) =>
-    (preferredOrder.get(a) ?? preferredOrder.size) - (preferredOrder.get(b) ?? preferredOrder.size),
-);
+
+type IconCatalog = typeof import("virtual:selfhost-workspace-icons").default;
+async function loadIcons() {
+  // 主机表单即使收起外观也会挂载。按需加载目录，避免普通会话和账号头像上传执行图标索引。
+  const { default: icons } = await import("virtual:selfhost-workspace-icons");
+  return icons.toSorted(
+    ([a], [b]) =>
+      (preferredOrder.get(a) ?? preferredOrder.size) - (preferredOrder.get(b) ?? preferredOrder.size),
+  );
+}
 
 export function AvatarPicker({
   value,
@@ -135,15 +140,21 @@ export function AvatarPicker({
 }) {
   const { intl } = useZCodeIntl();
   const [browsing, setBrowsing] = useState(false);
+  const [catalog, setCatalog] = useState<IconCatalog | "loading" | "failed">();
   const [query, setQuery] = useState("");
   const [visibleCount, setVisibleCount] = useState(iconPageSize);
   const id = useId();
   const t = (key: string) => intl.formatMessage({ id: "selfhost." + key });
   const { image, icon, color } = parseWorkspaceAvatar(value);
   const normalizedQuery = query.trim().toLowerCase().replace(/\s+/g, " ");
+  function requestIcons() {
+    setCatalog("loading");
+    void loadIcons().then(setCatalog, () => setCatalog("failed"));
+  }
   const options = useMemo(
-    () =>
-      orderedIcons.map(([className, label, keywords]) => {
+    () => {
+      if (!catalog || typeof catalog === "string") return [];
+      return catalog.map(([className, label, keywords]) => {
         const legacy = legacyLabels.get(className);
         const local = legacy ? intl.formatMessage({ id: "selfhost.icon." + legacy }) : "";
         return {
@@ -151,8 +162,9 @@ export function AvatarPicker({
           label: local && !className.startsWith("fab ") ? local : label,
           search: `${className} ${label} ${keywords} ${local}`.toLowerCase(),
         };
-      }),
-    [intl],
+      });
+    },
+    [catalog, intl],
   );
   const results = useMemo(
     () => options.filter(({ search }) => search.includes(normalizedQuery)),
@@ -173,14 +185,25 @@ export function AvatarPicker({
           variant="outline"
           aria-expanded={browsing}
           aria-controls={id}
-          onClick={() => setBrowsing(!browsing)}
+          onClick={() => {
+            setBrowsing(!browsing);
+            if (!browsing && !catalog) requestIcons();
+          }}
         >
           {t("browseIcons")}
         </Button>
         <AvatarImageUpload change={change} onError={onError} onBusy={onBusy} />
       </div>
       <div id={id} hidden={!browsing}>
-        {browsing ? (
+        {browsing && catalog === "loading" ? (
+          <p role="status" className="text-ui-sm text-foreground-subtle">
+            {intl.formatMessage({ id: "common.loading" })}
+          </p>
+        ) : browsing && catalog === "failed" ? (
+          <Button type="button" size="sm" variant="outline" onClick={requestIcons}>
+            {intl.formatMessage({ id: "common.retry" })}
+          </Button>
+        ) : browsing ? (
           <div className="grid gap-2">
             <Input
               type="search"
