@@ -149,7 +149,8 @@ export function DirectoryBrowser({
       }
       setEntries(selectFiles ? result : filterDirectoryBrowserEntries(result));
       setCurrentPath(path);
-      setInputPath(path);
+      // SSH 目录返回时用户可能已经开始输入下一个路径。列表仍归本次导航，只同步未编辑的输入框。
+      setInputPath((current) => (current === inputPath ? path : current));
       onPathChange?.(path);
       onNavigationStateChange?.(true);
       // 滚动到顶部

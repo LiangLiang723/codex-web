@@ -127,6 +127,7 @@ async function verify(page, origin) {
   const pageErrors = [];
   const submissions = [];
   const creations = [];
+  let holdDirectoryRead;
   page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
   const browserState = browserStateFixture({ "zcode-locale-preference": "zh-CN" });
   await page.addInitScript(() => {
@@ -164,6 +165,7 @@ async function verify(page, origin) {
     if (url.pathname === "/api/selfhost/workspace" && request?.method === "readdir") {
       assert.equal(request.hostId, hostId);
       const { path } = request.args[0];
+      if (path === cwd && holdDirectoryRead) await holdDirectoryRead.promise;
       const listing = {
         [cwd]: [{ name: "docs", path: cwd + "/docs", type: "directory" }],
         [cwd + "/docs"]: [{ name: "fixture.md", path: cwd + "/docs/fixture.md", type: "file" }],
@@ -429,9 +431,17 @@ async function verify(page, origin) {
   await editor.focus();
   await page.keyboard.press("End");
   await page.keyboard.insertText(" @");
-  await openRemoteFiles(at);
   const directoryPath = fileDialog.getByRole("textbox");
-  await directoryPath.fill(cwd + "/docs");
+  holdDirectoryRead = Promise.withResolvers();
+  try {
+    await openRemoteFiles(at);
+    await directoryPath.fill(cwd + "/docs");
+  } finally {
+    holdDirectoryRead.resolve();
+    holdDirectoryRead = undefined;
+  }
+  await fileDialog.getByRole("button", { name: "docs", exact: true }).waitFor();
+  assert.equal(await directoryPath.inputValue(), cwd + "/docs", "Late directory response replaced typing");
   await directoryPath.press("Enter");
   await activate(fileDialog.getByRole("button", { name: "fixture.md", exact: true }));
   await activate(confirmFile);
