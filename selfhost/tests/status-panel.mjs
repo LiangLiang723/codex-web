@@ -7,6 +7,7 @@ import {
 } from "./fixtures/brand-status.mjs";
 import {
   statusTrigger,
+  timelineChecks,
   verifyHeaderStatusTrigger,
   verifyTableInset,
 } from "./fixtures/status-panel-layout.mjs";
@@ -184,6 +185,8 @@ const panel = (page) => page.getByTestId("selfhost-status-panel");
 const sessionPane = (page, id) =>
   page.locator(`[data-v4-conversation-drop-target][data-session-id="${id}"]`);
 const timelineSelector = `[data-session-id="${threadId}"] [data-v4-timeline-scroll]`;
+const { timelineScrollTop, waitForTimelineBottom, verifyIndependentStatusScroll } =
+  timelineChecks(timelineSelector);
 const desktopStatusScroller = '[data-testid="selfhost-status-panel"]';
 const mobileStatusScroller =
   '[data-slot="bottom-sheet-content"] > div:has(> [data-status-section])';
@@ -472,63 +475,6 @@ async function verifyMainTrack(page, { status, label } = {}) {
   return geometry;
 }
 
-async function timelineScrollTop(page) {
-  return page.locator(timelineSelector).evaluate(async (element) => {
-    // A native drag can mount virtual rows. Read after their measurements settle.
-    let top = element.scrollTop;
-    let height = element.scrollHeight;
-    let stableFrames = 0;
-    for (let frame = 0; frame < 20 && stableFrames < 4; frame += 1) {
-      await new Promise((resolveFrame) => requestAnimationFrame(resolveFrame));
-      stableFrames =
-        top === element.scrollTop && height === element.scrollHeight ? stableFrames + 1 : 0;
-      top = element.scrollTop;
-      height = element.scrollHeight;
-    }
-    return top;
-  });
-}
-
-async function waitForTimelineBottom(page) {
-  await page
-    .waitForFunction((selector) => {
-      const scroll = document.querySelector(selector);
-      return (
-        scroll?.dataset.following === "true" &&
-        scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2
-      );
-    }, timelineSelector)
-    .catch(async (error) => {
-      const state = await page.locator(timelineSelector).evaluate((scroll) => ({
-        following: scroll.dataset.following,
-        top: scroll.scrollTop,
-        bottom: scroll.scrollHeight - scroll.clientHeight,
-      }));
-      throw new Error(`The timeline did not reach the bottom: ${JSON.stringify(state)}`, {
-        cause: error,
-      });
-    });
-}
-
-async function verifyIndependentStatusScroll(page, selector) {
-  const before = await timelineScrollTop(page);
-  const scroller = page.locator(selector);
-  const { x, y, range } = await scroller.evaluate((element) => {
-    const bounds = element.getBoundingClientRect();
-    return {
-      x: bounds.left + 5,
-      y: bounds.top + 60,
-      range: element.scrollHeight - element.clientHeight,
-    };
-  });
-  assert(range > 0, "The fixture needs a long status panel");
-  await page.mouse.move(x, y);
-  await page.mouse.wheel(0, range + 120);
-  await page.waitForFunction((area) => document.querySelector(area)?.scrollTop > 0, selector);
-  assert.equal(await timelineScrollTop(page), before);
-  await scroller.evaluate((element) => (element.scrollTop = 0));
-}
-
 async function verifyDesktop(page, origin, width, screenshots) {
   const fixture = await installFixture(page, origin);
   const status = panel(page);
@@ -545,6 +491,10 @@ async function verifyDesktop(page, origin, width, screenshots) {
   const pet = page.locator('[data-codex-pet]');
   const railPet = pet.and(page.locator('[data-pet-placement="rail"]'));
   await railPet.waitFor();
+  // placement 在移动开始时即已更新。等待本次位移动画完成后再量实际中心。
+  await railPet.evaluate((node) =>
+    Promise.all(node.getAnimations().map((animation) => animation.finished.catch(() => {}))),
+  );
   const petBox = await railPet.boundingBox();
   assert(Math.abs(petBox.x + petBox.width / 2 - (panelBox.x + panelBox.width / 2)) < 2);
   assert(petBox.y >= panelBox.y + panelBox.height);

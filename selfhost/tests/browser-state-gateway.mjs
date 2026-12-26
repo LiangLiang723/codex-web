@@ -91,7 +91,19 @@ try {
   await start();
   assert.equal((await api(route, null)).status, 401);
   assert.equal((await api(route, null, "PATCH", { changes: [] })).status, 401);
-  const first = await login("first-fixture", fixturePassword);
+  const ordinary = await api("/api/auth/login", null, "POST", {
+    username: "first-fixture", password: fixturePassword,
+  });
+  const plain = await ordinary.json();
+  const remainingDays = (Date.parse(plain.expiresAt) - Date.now()) / 86_400_000;
+  assert(remainingDays > 29 && remainingDays <= 30);
+  const durable = await api("/api/auth/login", null, "POST", {
+    username: "first-fixture", password: fixturePassword, rememberMe: true,
+  });
+  assert.equal(durable.status, 200);
+  assert.equal(durable.headers.get("cache-control"), "no-store");
+  const { token: first, expiresAt } = await durable.json();
+  assert(Date.parse(expiresAt) > Date.now() + 100 * 365 * 86_400_000);
   const otherSession = await login("first-fixture", fixturePassword);
   const otherUser = await login("other-fixture", fixturePassword);
   const theme = "zcode-theme", pet = "codex-web:conversation-pet-preferences", client = "zcode-v4-client-id:v1";
@@ -102,6 +114,8 @@ try {
   assert.deepEqual(await read(otherSession), { [theme]: "zai-light", [pet]: "fixture" });
   assert.deepEqual(await read(otherUser), {});
 
+  await write(otherUser, [["zcode-locale-preference", "pt-BR"]], true);
+  assert.equal((await read(otherUser))["zcode-locale-preference"], "pt-BR");
   await write(first, [[pet, null]]);
   const imported = await write(first, [
     [theme, "zai-dark"], [pet, "old"], ["zcode-locale-preference", "ko-KR"],
@@ -113,6 +127,7 @@ try {
   assert.equal(settings.localePreference, "ko-KR");
   assert.equal((await api(route, first, "PATCH", { changes: [["selfhost.auth", "fixture"]] })).status, 400);
 
+  assert.equal((await api(route, first, "PATCH", { changes: [["selfhost.username", "fixture"]] })).status, 400);
   await stop();
   await start();
   assert.deepEqual(await read(first), imported);
@@ -127,6 +142,12 @@ try {
   assert.equal((await api("/api/auth/logout", first, "POST")).status, 200);
   assert.equal((await api(route, first)).status, 401);
   assert.equal((await read(otherSession))[theme], "zai-light");
+  assert.equal((await api("/api/selfhost/account", otherSession, "PATCH", {
+    currentPassword: fixturePassword, newPassword: randomBytes(24).toString("hex"),
+  })).status, 200);
+  assert.equal((await api(route, plain.token)).status, 401);
+  assert.equal((await api(route, otherSession)).status, 401);
+  assert.equal((await api(route, otherUser)).status, 200);
   console.log("SQLite account state migration, tombstones, session scoping, encryption and restart passed");
 } finally {
   await stop();

@@ -205,7 +205,7 @@ function RenderedPage({
       handle?.dispose();
       mount.replaceChildren();
     };
-  }, [document, generation, onNavigate, onOpenBrowserUrl, onRenderError, pageIndex]);
+  }, [document, generation, mountRef, onNavigate, onOpenBrowserUrl, onRenderError, pageIndex]);
 
   return (
     <div

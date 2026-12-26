@@ -372,7 +372,7 @@ try {
   const html = await response.text();
   assert.doesNotMatch(
     html,
-    /\/assets\/(Workbench|PrivateShare|SettingsPage|PreviewPane|IntlProvider|katex|mermaid|zh-CN|en-US|ja-JP|ru-RU|ko-KR)-/,
+    /\/assets\/(Workbench|PrivateShare|SettingsPage|PreviewPane|IntlProvider|katex|mermaid|zh-CN|en-US|ja-JP|ru-RU|ko-KR|es-ES|pt-BR|hi-IN|id-ID|tr-TR)-/,
   );
   const bakedBuild = html.includes('name="codex-bot-baked"');
   if (bakedBuild) {
@@ -469,7 +469,7 @@ try {
       assert(assets.some((path) => /\/zh-CN-/.test(path)));
       assert(
         !assets.some((path) =>
-          /\/(?:en-US|ja-JP|ru-RU|ko-KR|SettingsPage|PreviewPane|katex|mermaid)-/.test(path),
+          /\/(?:en-US|ja-JP|ru-RU|ko-KR|es-ES|pt-BR|hi-IN|id-ID|tr-TR|SettingsPage|PreviewPane|katex|mermaid)-/.test(path),
         ),
       );
       const refreshed = page.waitForResponse((response) => {

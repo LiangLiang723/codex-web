@@ -8,8 +8,9 @@ export async function verifyAccount(browser, base, username, password) {
   const newPassword = randomUUID();
   const first = await browser.newContext({ locale: "zh-CN" }),
     second = await browser.newContext({ locale: "zh-CN" });
-  async function login(page, user, secret) {
+  async function login(page, user, secret, remember = false) {
     await page.goto(base + "/?manage=1");
+    await page.getByRole("checkbox", { name: "记住我", exact: true }).setChecked(remember);
     await page.locator("input[name=username]").fill(user);
     await page.locator("input[name=password]").fill(secret);
     await page.getByRole("button", { name: "登录", exact: true }).click();
@@ -18,7 +19,28 @@ export async function verifyAccount(browser, base, username, password) {
   try {
     const a = await first.newPage(),
       b = await second.newPage();
-    await Promise.all([login(a, username, password), login(b, username, password)]);
+    await a.goto(base + "/?manage=1");
+    assert.equal(await a.getByRole("checkbox", { name: "记住我", exact: true }).isChecked(), false);
+    assert.equal(await a.locator("input[name=password]").getAttribute("autocomplete"), "current-password");
+    await a.locator("input[name=username]").fill(username);
+    await a.locator("input[name=password]").fill(randomUUID());
+    await a.getByRole("checkbox", { name: "记住我", exact: true }).check();
+    await a.getByRole("button", { name: "登录", exact: true }).click();
+    await a.getByRole("alert").waitFor();
+    assert.equal(await a.evaluate(() => localStorage.getItem("selfhost.username")), null);
+    await Promise.all([login(a, username, password, true), login(b, username, password)]);
+    assert.equal(await a.evaluate(() => localStorage.getItem("selfhost.username")), username);
+    assert.equal(await b.evaluate(() => localStorage.getItem("selfhost.username")), null);
+    const saved = await first.storageState();
+    assert(!JSON.stringify(saved).includes(password));
+    const reopened = await browser.newContext({ storageState: saved });
+    try {
+      const restored = await reopened.newPage();
+      await restored.goto(base + "/?manage=1");
+      await restored.getByRole("button", { name: "账号设置" }).waitFor();
+    } finally {
+      await reopened.close();
+    }
     await a.getByRole("button", { name: "账号设置" }).click();
     const dialog = a.getByRole("dialog");
     const png = await a.evaluate(() => {
@@ -74,7 +96,10 @@ export async function verifyAccount(browser, base, username, password) {
       data: { username, password },
     });
     assert.equal(old.status(), 401);
+    assert.equal(await a.locator("input[name=username]").inputValue(), username);
+    assert(await a.getByRole("checkbox", { name: "记住我", exact: true }).isChecked());
     await login(a, name, newPassword);
+    assert.equal(await a.evaluate(() => localStorage.getItem("selfhost.username")), null);
     await a.getByRole("button", { name: "账号设置" }).click();
     assert.equal(
       await a.getByRole("dialog").getByLabel("用户名", { exact: true }).inputValue(),

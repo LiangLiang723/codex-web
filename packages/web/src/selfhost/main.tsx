@@ -22,8 +22,10 @@ import { Gateway, accountProfileSchema, type AccountProfile } from "./gateway.js
 import { flushBrowserState, openAccountBrowserState } from "./browserState.js";
 import { prepareWorkspaceStartup, type WorkspaceStartup } from "./workspaceStartup.js";
 import "../styles.css";
+import "./timeline.css";
 
 const tokenKey = "selfhost.auth";
+const usernameKey = "selfhost.username";
 const restoredToken = localStorage.getItem(tokenKey) || "";
 const loadWorkspaceLocale = () =>
   import("@zcode/ui/i18n")
@@ -105,18 +107,42 @@ function BrowserStateFailure({ boot, retry }: { boot: boolean; retry: () => void
   );
 }
 
+async function offerPasswordSave(username: string, password: string) {
+  // 密码仅交给浏览器管理。局域网 HTTP 或禁用密码管理时仍可用登录令牌恢复。
+  const CredentialType = (window as Window & {
+    PasswordCredential?: new (info: { id: string; password: string }) => Credential;
+  }).PasswordCredential;
+  if (window.isSecureContext && CredentialType && navigator.credentials?.store) {
+    await navigator.credentials.store(new CredentialType({ id: username, password }));
+  }
+}
+
 function Login({ onLogin }: { onLogin: (token: string) => void }) {
+  const [savedUsername] = useState(() => localStorage.getItem(usernameKey) ?? "");
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const { username, password } = Object.fromEntries(new FormData(e.currentTarget));
+    if (busy) return;
+    const fields = new FormData(e.currentTarget);
+    const username = fields.get("username");
+    const password = fields.get("password");
+    const rememberMe = fields.has("rememberMe");
     setBusy(true);
     setError("");
     try {
       if (typeof username !== "string" || typeof password !== "string")
         throw Error("请输入用户名和密码");
-      onLogin(await Gateway.login({ username, password }));
+      const token = await Gateway.login({ username, password, rememberMe });
+      if (rememberMe) {
+        localStorage.setItem(usernameKey, username.trim());
+        void offerPasswordSave(username.trim(), password).catch(() => {
+          // 用户拒绝保存或浏览器不支持时，已认证的网页登录仍然有效。
+        });
+      } else {
+        localStorage.removeItem(usernameKey);
+      }
+      onLogin(token);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -129,21 +155,37 @@ function Login({ onLogin }: { onLogin: (token: string) => void }) {
         title: "登录",
         description: "使用网页账号登录 Codex 工作区。",
         form: (
-          <form onSubmit={submit} className="grid gap-3">
+          <form onSubmit={submit} autoComplete="on" className="grid gap-3">
             <label className="grid gap-1 text-ui-xs">
               用户名
-              <Input autoFocus name="username" autoComplete="username" required />
+              <Input autoFocus={!savedUsername} name="username" autoComplete="username" defaultValue={savedUsername} required />
             </label>
             <label className="grid gap-1 text-ui-xs">
               密码
-              <Input type="password" name="password" autoComplete="current-password" required />
+              <Input autoFocus={Boolean(savedUsername)} type="password" name="password" autoComplete="current-password" required />
             </label>
+            <div className="grid gap-1">
+              <label className="flex w-fit cursor-pointer items-center gap-2 text-ui-sm">
+                <input
+                  className="size-4 cursor-pointer accent-primary"
+                  type="checkbox"
+                  name="rememberMe"
+                  defaultChecked={Boolean(savedUsername)}
+                  aria-describedby="remember-hint"
+                  disabled={busy}
+                />
+                记住我
+              </label>
+              <p id="remember-hint" className="text-ui-xs text-foreground-subtle">
+                在此设备上保持登录，直到退出或修改密码。请仅在私人设备上勾选。
+              </p>
+            </div>
             {error && (
               <p className="text-ui-xs text-destructive" role="alert">
                 {error}
               </p>
             )}
-            <Button disabled={busy}>登录</Button>
+            <Button type="submit" disabled={busy}>登录</Button>
           </form>
         ),
       }}

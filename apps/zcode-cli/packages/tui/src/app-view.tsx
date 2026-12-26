@@ -99,10 +99,11 @@ export function AppView(props: {
   expandedWorkflowRunIds?: ReadonlySet<string>;
 }): React.ReactElement {
   const readOnly = Boolean(props.subagents?.selected);
+  const { copyCurrentSelection, editorRef } = props;
   const handleShellMouseUp = React.useCallback(() => {
-    props.copyCurrentSelection();
-    if (!readOnly) props.editorRef.current?.focus();
-  }, [props.copyCurrentSelection, props.editorRef, readOnly]);
+    copyCurrentSelection();
+    if (!readOnly) editorRef.current?.focus();
+  }, [copyCurrentSelection, editorRef, readOnly]);
   const actionPanelContentWidth = actionPanelContentWidthForTerminal(
     props.terminalWidth,
     props.sidebarLayout.reservedWidth,

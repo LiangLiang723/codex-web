@@ -11,6 +11,9 @@ const options = {
   platform: "node",
   target: "node20",
   format: "cjs",
+  // 上游恢复索引时通过 createRequire(import.meta.url) 加载内置 SQLite。
+  // CommonJS 中没有 import.meta，用实际发布文件名作为同一模块的加载起点。
+  define: { "import.meta.url": "__filename" },
   outfile: destination,
   alias: { "@zcode/contracts": resolve(root, "apps/zcode-cli/packages/contracts/src/index.ts") },
   external: ["@napi-rs/keyring"],

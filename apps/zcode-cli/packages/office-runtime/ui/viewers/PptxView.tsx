@@ -81,6 +81,8 @@ export const PptxView = forwardRef<ViewerHandle, ViewerProps>(function PptxView(
   useEffect(() => {
     let cancelled = false;
     const list = listRef.current!;
+    const thumbnails = thumbs.current;
+    const objectUrls = mediaCache.current;
     (async () => {
       const files = await parseZipLazyMedia(props.bytes, RECOMMENDED_ZIP_LIMITS);
       if (cancelled) return;
@@ -111,10 +113,10 @@ export const PptxView = forwardRef<ViewerHandle, ViewerProps>(function PptxView(
       cancelled = true;
       for (const slot of slots.current) slot.handle?.dispose();
       slots.current = [];
-      for (const thumb of thumbs.current.values()) thumb.handle.dispose();
-      thumbs.current.clear();
-      for (const url of mediaCache.current.values()) URL.revokeObjectURL(url);
-      mediaCache.current.clear();
+      for (const thumb of thumbnails.values()) thumb.handle.dispose();
+      thumbnails.clear();
+      for (const url of objectUrls.values()) URL.revokeObjectURL(url);
+      objectUrls.clear();
     };
   }, [props.bytes]);
 

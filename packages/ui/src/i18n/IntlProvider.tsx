@@ -35,6 +35,11 @@ const localeLoaders = {
   "ja-JP": () => import("./locales/ja-JP.js"),
   "ru-RU": () => import("./locales/ru-RU.js"),
   "ko-KR": () => import("./locales/ko-KR.js"),
+  "es-ES": () => import("./locales/es-ES.js"),
+  "pt-BR": () => import("./locales/pt-BR.js"),
+  "id-ID": () => import("./locales/id-ID.js"),
+  "hi-IN": () => import("./locales/hi-IN.js"),
+  "tr-TR": () => import("./locales/tr-TR.js"),
 } satisfies Record<Locale, () => Promise<{ default: Messages }>>;
 const inFlight = new Map<Locale, Promise<Messages>>();
 
@@ -469,4 +474,26 @@ export function useZCodeIntl(): IntlContextValue {
     throw new Error("useZCodeIntl 必须在 ZCodeIntlProvider 内使用");
   }
   return ctx;
+}
+
+const RELATIVE_TIME_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
+  ["minute", 60_000],
+  ["hour", 3_600_000],
+  ["day", 86_400_000],
+  ["month", 30 * 86_400_000],
+  ["year", 365 * 86_400_000],
+];
+
+/** 「2 分钟前 / 昨天 / 6 个月前」：按最大可用单位取整，跟随当前语言。 */
+export function useRelativeTime(): (timestamp: number, now?: number) => string {
+  const { locale } = useZCodeIntl();
+  return useMemo(() => {
+    const format = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+    return (timestamp: number, now = Date.now()) => {
+      const diff = Math.max(0, now - timestamp);
+      let unit = RELATIVE_TIME_UNITS[0]!;
+      for (const candidate of RELATIVE_TIME_UNITS) if (diff >= candidate[1]) unit = candidate;
+      return format.format(-Math.floor(diff / unit[1]), unit[0]);
+    };
+  }, [locale]);
 }

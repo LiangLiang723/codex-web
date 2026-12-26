@@ -5,7 +5,7 @@ import { gatewayDatabase, withGatewayDatabaseTransaction } from "./gateway/stora
 import { settingsFor, updateSettings } from "./selfhost-settings";
 
 const localeKey = "zcode-locale-preference";
-const locales = new Set(["zh-CN", "en-US", "ja-JP", "ko-KR", "ru-RU"]);
+const locales = new Set(["zh-CN", "en-US", "ja-JP", "ko-KR", "ru-RU", "es-ES", "pt-BR", "id-ID", "hi-IN", "tr-TR"]);
 const loginScopedKeys = new Set(["zcode-v4-client-id:v1", "zcode-v4-pending-commands:v1"]);
 
 export function isBrowserStateKey(key: string) {

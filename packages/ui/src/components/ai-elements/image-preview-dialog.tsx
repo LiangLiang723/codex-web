@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowLeftIcon, ArrowRightIcon, XIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { ChatAttachmentDownload } from "@/ChatMediaAttachmentPreviewDialog.js";
 import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
@@ -88,12 +88,15 @@ export function ImagePreviewDialog({
   }, [activeIndex, activeItem?.src, open]);
 
   useEffect(() => {
+    const video = previewVideoRef.current;
     return () => {
       // 媒体 gallery 切离 video 时旧播放器可能继续解码或发声；显式暂停，
       // 让图片/视频混合导航只保留当前项的播放生命周期。
-      previewVideoRef.current?.pause();
+      video?.pause();
     };
-  }, [activeIndex, open]);
+  }, [activeIndex, activeItem?.src, open]);
+
+  const navigateFromKeyboard = useEffectEvent(navigate);
 
   useEffect(() => {
     if (!open) return;
@@ -104,12 +107,12 @@ export function ImagePreviewDialog({
           event.target.closest("input,textarea,[contenteditable=true]"))
       )
         return;
-      if (event.key === "ArrowLeft") navigate(-1);
-      else if (event.key === "ArrowRight") navigate(1);
+      if (event.key === "ArrowLeft") navigateFromKeyboard(-1);
+      else if (event.key === "ArrowRight") navigateFromKeyboard(1);
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeIndex, items.length, open]);
+  }, [open]);
 
   const downloadActiveImage = async (): Promise<string | null> => {
     if (!activeItem?.src || activeItemIsVideo || imageDownloadRef.current) return null;
@@ -166,8 +169,13 @@ export function ImagePreviewDialog({
           {activeItem?.alt || intl.formatMessage({ id: "chat.attachments.preview.title" })}
         </DialogTitle>
         <div className="pointer-events-auto absolute right-4 top-4 z-20 flex items-center gap-2 [app-region:no-drag] platform-mac-desktop:top-12 platform-linux-desktop:right-6 platform-linux-desktop:top-4 platform-windows-desktop:right-6 platform-windows-desktop:top-[calc(env(titlebar-area-height,48px)_+_0.5rem)]">
-          {activeItem?.readForDownload && (activeItemIsVideo || !activeItem.src || imageDecodeFailed) ? (
-            <ChatAttachmentDownload key={activeIndex} filename={activeItem.filename || activeItem.alt} read={activeItem.readForDownload} />
+          {activeItem?.readForDownload &&
+          (activeItemIsVideo || !activeItem.src || imageDecodeFailed) ? (
+            <ChatAttachmentDownload
+              key={activeIndex}
+              filename={activeItem.filename || activeItem.alt}
+              read={activeItem.readForDownload}
+            />
           ) : null}
           <DialogClose asChild>
             <Button
@@ -267,7 +275,9 @@ export function ImagePreviewDialog({
               alt={activeItem.alt}
               filename={activeItem.filename}
               // 图片传输成功后仍可能解码失败。此时保留附件本身的下载入口。
-              onImageError={activeItem.readForDownload ? () => setFailedImageSrc(activeItem.src) : undefined}
+              onImageError={
+                activeItem.readForDownload ? () => setFailedImageSrc(activeItem.src) : undefined
+              }
               onDownload={downloadActiveImage}
               downloading={isDownloading}
               imageTestId={imageTestId}
@@ -277,7 +287,11 @@ export function ImagePreviewDialog({
             />
           ) : activeItem.error || imageDecodeFailed ? (
             <p className="text-center text-ui-base text-destructive" role="alert">
-              {intl.formatMessage({ id: imageDecodeFailed ? "chat.attachments.preview.fileUnsupported" : "chat.attachments.preview.unavailable" })}
+              {intl.formatMessage({
+                id: imageDecodeFailed
+                  ? "chat.attachments.preview.fileUnsupported"
+                  : "chat.attachments.preview.unavailable",
+              })}
             </p>
           ) : activeItem.loading ? (
             <p className="text-ui-base text-foreground-subtle" role="status">

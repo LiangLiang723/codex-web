@@ -3,7 +3,6 @@ import { createRoot } from "react-dom/client";
 import { applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import {
   kindOf,
-  type DocKind,
   type DocumentInfo,
   type DocxBlockKey,
   type FileHandle,
@@ -19,6 +18,8 @@ import { getHost } from "#ui/host.ts";
 import {
   clip,
   describeFailure,
+  isPaged,
+  isZoomable,
   readRecent,
   useHostContext,
   writeRecent,
@@ -66,15 +67,15 @@ import type {
 
 const host = getHost();
 
-const PAGED: DocKind[] = ["pdf", "docx", "pptx"];
-/** Viewers with fit modes and zoom in the page control. */
-const ZOOMABLE: DocKind[] = ["pdf", "docx"];
 /** Below this panel width the drawer floats over the pages; at or above it, it docks. */
 const DOCK_WIDTH = 720;
 const INLINE_HEIGHT = 380;
 function Shell() {
   const context = useHostContext();
   const t = strings(context?.locale ?? navigator.language);
+  // 语言切换不重建查看器，异步错误使用当前语言。
+  const stringsRef = useRef(t);
+  stringsRef.current = t;
   const dark = context?.theme === "dark";
   const inline = context?.displayMode === "inline";
 
@@ -173,7 +174,7 @@ function Shell() {
     setZoom(null);
     setChanged(null);
     setFind(CLOSED_FIND);
-  }, []);
+  }, [setFind, setOffscreen]);
 
   const load = useCallback(
     async (target: string, reveal?: { targets: ShowTarget[]; note: string | null } | null) => {
@@ -234,7 +235,7 @@ function Shell() {
         ? { note, targets: results, index: 0, visible: Boolean(note) || results.length > 1 }
         : null,
     );
-  }, []);
+  }, [setFind]);
 
   const applyReveal = useCallback(
     (targets: ShowTarget[], note: string | null) => {
@@ -483,7 +484,7 @@ function Shell() {
   }, [doc]);
 
   const docked = wide && !inline;
-  const paged = Boolean(kind && PAGED.includes(kind));
+  const paged = Boolean(kind && isPaged(kind));
   const drawerAvailable =
     Boolean(doc && ready && kind !== "xlsx") &&
     Boolean(viewer.current?.thumbnail || doc?.info.outline.length);
@@ -542,10 +543,9 @@ function Shell() {
             onLink: (url: string) => void host.app.openLink({ url }).catch(() => undefined),
             onReady,
             onError: (error: Error) =>
-              setFailure(describeFailure(t, error, docRef.current?.info.path ?? null)),
+              setFailure(describeFailure(stringsRef.current, error, docRef.current?.info.path ?? null)),
           }
         : null,
-    // `t` only words errors; a locale change does not need a new viewer.
     [doc, dark, inline, onReady, onSelect, onRevealHit],
   );
 
@@ -743,7 +743,7 @@ function Shell() {
                 t={t}
                 frame={canvasRef}
                 page={page}
-                zoom={kind && ZOOMABLE.includes(kind) ? zoom : null}
+                zoom={kind && isZoomable(kind) ? zoom : null}
                 onPage={goToPage}
                 onZoom={(direction) => viewer.current?.zoom(direction)}
                 onFit={() => viewer.current?.fit("width")}
@@ -769,7 +769,7 @@ function Shell() {
       {menu === "more" && doc ? (
         <MoreMenu
           t={t}
-          zoomable={ZOOMABLE.includes(doc.info.kind)}
+          zoomable={isZoomable(doc.info.kind)}
           zoomMode={zoom?.mode}
           onFit={(mode) => {
             viewer.current?.fit(mode);

@@ -210,7 +210,13 @@ async function verify(page, origin) {
     waitUntil: "domcontentloaded",
   });
   const taskRow = page.getByTestId(`task-item-${taskId}`).first();
+  // 菜单异步插入路径操作时，4.2 会拦截移动过的菜单项。仅在该菜单完成布局后点击。
   const deleteItem = page.getByTestId("task-permanent-delete");
+  async function selectDeletion() {
+    const menu = page.locator('[role="menu"][data-state="open"]:not([data-layout-settling])')
+      .filter({ has: page.getByRole("menuitem", { name: "复制任务路径", exact: true }) });
+    await menu.getByTestId("task-permanent-delete").click();
+  }
   if (page.viewportSize().width < 600) {
     await taskRow.scrollIntoViewIfNeeded();
     const rowBox = await taskRow.boundingBox();
@@ -230,7 +236,7 @@ async function verify(page, origin) {
   await deleteItem.waitFor();
   for (const label of ["反馈问题", "查看模型调用轨迹"])
     assert.equal(await page.getByRole("menuitem", { name: label, exact: true }).count(), 0);
-  await deleteItem.click();
+  await selectDeletion();
   const deletion = page.getByTestId("selfhost-task-delete-confirmation");
   await deletion.getByText(/Deletion fixture/).waitFor();
   assert.equal(deletionRequests.length, 0);
@@ -238,14 +244,14 @@ async function verify(page, origin) {
   await deletion.waitFor({ state: "hidden" });
   assert.equal(deletionRequests.length, 0);
   await taskRow.click({ button: "right" });
-  await deleteItem.click();
+  await selectDeletion();
   await deletion.getByTestId("confirm-dialog-confirm").click();
   await page.getByText(/Fixture deletion denied/).waitFor();
   assert(await taskRow.isVisible());
   assert.equal(deletionRequests.length, 1);
   rejectDelete = false;
   await taskRow.click({ button: "right" });
-  await deleteItem.click();
+  await selectDeletion();
   await deletion.getByTestId("confirm-dialog-confirm").click();
   await taskRow.waitFor({ state: "detached" });
   assert.equal(deletionRequests.length, 2);

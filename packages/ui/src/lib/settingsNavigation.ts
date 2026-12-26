@@ -21,6 +21,7 @@ export type SettingsSectionId =
   | "skill"
   | "plugins"
   | "projects"
+  | "worktrees"
   | "archives"
   | "shares"
   | "usage"
@@ -44,6 +45,7 @@ const SETTINGS_SECTION_INTENT_KEY = "zcode-settings-section-intent",
 const SETTINGS_SOURCE_SERVER_ID_INTENT_KEY = "zcode-settings-source-server-id-intent";
 const SETTINGS_SOURCE_SERVER_DETAILS_INTENT_KEY = "zcode-settings-source-server-details-intent";
 const SETTINGS_MODEL_PROVIDER_ID_INTENT_KEY = "zcode-settings-model-provider-id-intent";
+const SETTINGS_WORKTREES_TARGET_INTENT_KEY = "zcode-settings-worktrees-target-intent";
 const SETTINGS_HOOK_WORKSPACE_PATH_INTENT_KEY = "zcode-settings-hook-workspace-path-intent";
 const SETTINGS_SECTION_INTENT_EVENT = "zcode:settings-section-intent",
   SETTINGS_LAST_SECTION_STORAGE_KEY = "zcode-settings-last-section";
@@ -71,6 +73,16 @@ const SELFHOST_HIDDEN_SETTINGS_SECTIONS = new Set<SettingsSectionId>([
   "projects",
   "migration",
 ]);
+/** 项目菜单 › Worktrees 的落点：预选项目所在设备与该项目（docs/git/worktree.md §3.10）。 */
+export interface SettingsWorktreesTarget {
+  projectId: string;
+  /** 项目名：项目没有 worktree 时，项目过滤仍显示这个名称。 */
+  projectName: string;
+  /** 项目主目录；本机项目据此选中本机设备。 */
+  workspacePath: string;
+  /** 远端项目所在设备；本机项目缺省。 */
+  sourceServerId?: string;
+}
 
 export interface SettingsSectionIntentEventDetail {
   section: SettingsSectionId;
@@ -81,6 +93,7 @@ export interface SettingsSectionIntentEventDetail {
   modelProviderId?: string;
   sourceServerId?: string;
   sourceServerDetails?: boolean;
+  worktreesTarget?: SettingsWorktreesTarget;
   /** 受管 worktree 任务「去审核」时的会话 cwd，钩子设置页按它发现声明（D23）。 */
   hookWorkspacePath?: string;
 }
@@ -108,6 +121,7 @@ function isSettingsSectionId(value: string): value is SettingsSectionId {
     value === "skill" ||
     value === "plugins" ||
     value === "projects" ||
+    value === "worktrees" ||
     value === "archives" ||
     value === "shares" ||
     value === "usage" ||
@@ -266,6 +280,7 @@ export function setPendingSettingsSectionIntent(
     sourceServerId?: string;
     sourceServerDetails?: boolean;
     usageTab?: SettingsUsageTabTarget;
+    worktreesTarget?: SettingsWorktreesTarget;
     hookWorkspacePath?: string;
   } = {},
 ): void {
@@ -318,6 +333,14 @@ export function setPendingSettingsSectionIntent(
     } else {
       getBrowserSessionStorage().removeItem(SETTINGS_MODEL_PROVIDER_ID_INTENT_KEY);
     }
+    if (section === "worktrees" && options.worktreesTarget) {
+      getBrowserSessionStorage().setItem(
+        SETTINGS_WORKTREES_TARGET_INTENT_KEY,
+        JSON.stringify(options.worktreesTarget),
+      );
+    } else {
+      getBrowserSessionStorage().removeItem(SETTINGS_WORKTREES_TARGET_INTENT_KEY);
+    }
     if (hookWorkspacePath) {
       getBrowserSessionStorage().setItem(SETTINGS_HOOK_WORKSPACE_PATH_INTENT_KEY, hookWorkspacePath);
     } else {
@@ -345,6 +368,9 @@ export function setPendingSettingsSectionIntent(
               ...(options.sourceServerDetails ? { sourceServerDetails: true } : {}),
             }
           : {}),
+        ...(section === "worktrees" && options.worktreesTarget
+          ? { worktreesTarget: options.worktreesTarget }
+          : {}),
       },
     }),
   );
@@ -364,9 +390,34 @@ function clearPendingSettingsSectionIntent(): void {
     getBrowserSessionStorage().removeItem(SETTINGS_PLUGIN_TAB_INTENT_KEY);
     getBrowserSessionStorage().removeItem(SETTINGS_PLUGIN_ORIGIN_INTENT_KEY);
     getBrowserSessionStorage().removeItem(SETTINGS_PLUGIN_SCOPE_KEY_INTENT_KEY);
+    getBrowserSessionStorage().removeItem(SETTINGS_WORKTREES_TARGET_INTENT_KEY);
     getBrowserSessionStorage().removeItem(SETTINGS_HOOK_WORKSPACE_PATH_INTENT_KEY);
   } catch {
     // 忽略浏览器存储异常，不影响主流程。
+  }
+}
+
+export function consumePendingSettingsWorktreesTarget(): SettingsWorktreesTarget | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    const raw = getBrowserSessionStorage().getItem(SETTINGS_WORKTREES_TARGET_INTENT_KEY);
+    getBrowserSessionStorage().removeItem(SETTINGS_WORKTREES_TARGET_INTENT_KEY);
+    if (!raw) return undefined;
+    const value = JSON.parse(raw) as Partial<SettingsWorktreesTarget>;
+    return typeof value.projectId === "string" &&
+      typeof value.projectName === "string" &&
+      typeof value.workspacePath === "string"
+      ? {
+          projectId: value.projectId,
+          projectName: value.projectName,
+          workspacePath: value.workspacePath,
+          ...(typeof value.sourceServerId === "string" && value.sourceServerId
+            ? { sourceServerId: value.sourceServerId }
+            : {}),
+        }
+      : undefined;
+  } catch {
+    return undefined;
   }
 }
 

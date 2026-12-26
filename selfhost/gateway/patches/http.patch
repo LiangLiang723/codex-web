@@ -1,3 +1,21 @@
+diff --git a/server/api/auth/login.post.ts b/server/api/auth/login.post.ts
+index 9bc2d6b27..b9625d7e0 100644
+--- a/server/api/auth/login.post.ts
++++ b/server/api/auth/login.post.ts
+@@ -5,11 +5,12 @@ import { userStore } from "../../utils/gateway/auth/users";
+ const loginSchema = z.object({
+   username: z.string().min(1),
+   password: z.string().min(1),
++  rememberMe: z.boolean().optional(),
+ });
+ 
+ export default defineEventHandler(async (event) => {
+   const input = await readValidatedBody(event, (body) => loginSchema.parse(body));
+-  const session = await userStore.login(input.username, input.password);
++  const session = await userStore.login(input.username, input.password, input.rememberMe);
+   if (!session) {
+     throw createError({
+       statusCode: 401,
 diff --git a/server/api/config/project-visibility.post.ts b/server/api/config/project-visibility.post.ts
 deleted file mode 100644
 index df95ec0..0000000

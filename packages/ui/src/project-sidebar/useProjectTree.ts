@@ -1,6 +1,5 @@
 import { flushSync } from "react-dom";
 import { selfHostedBuild } from "@zcode/shared/runtimeEnv";
-import { clearBrowserRecentVisitsForTask } from "@/store/browserRecentVisitsStore.js";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type {
   ProjectTree,
@@ -406,7 +405,7 @@ export function useProjectTree(isDesktop = false) {
             const task = accepted.current?.tree.tasks.find((row) => row.taskId === payload?.taskId);
             if (task) {
               const { taskId, workspacePath, workspaceIdentity } = task;
-              clearBrowserRecentVisitsForTask(workspaceIdentity?.trim() || workspacePath, taskId);
+              // 4.2 的网页访问记录属于工作区与远端会话，删除任务时不能连带清空其他任务共享的记录。
               removeTaskState(workspacePath, taskId, workspaceIdentity);
             }
           }

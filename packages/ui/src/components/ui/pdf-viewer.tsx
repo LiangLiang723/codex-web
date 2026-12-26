@@ -296,7 +296,7 @@ export function PdfViewer({ source, labels, onLoadError, className, ...props }: 
     return () => {
       window.clearTimeout(timer);
     };
-  }, [displayScale, renderScale, stageZoomOverlay]);
+  }, [displayScale, pageViewportRef, renderScale, stageZoomOverlay]);
 
   useEffect(() => {
     const container = scrollContainerRef.current;

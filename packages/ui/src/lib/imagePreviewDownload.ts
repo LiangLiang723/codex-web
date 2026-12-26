@@ -72,7 +72,9 @@ function safeDownloadBaseName(item: ImagePreviewDialogItem) {
     (item.filename || item.alt)
       .trim()
       .replace(/\.[a-z0-9]+$/iu, "")
-      .replace(/[<>:"/\\|?*\u0000-\u001f]/gu, "-")
+      // Windows 禁止控制字符。分开处理文件名保留字符与 C0 区间，保持逐字符替换。
+      .replace(/[<>:"/\\|?*]/gu, "-")
+      .replace(/\p{Cc}/gu, (char) => (char.charCodeAt(0) < 32 ? "-" : char))
       .slice(0, 80) || "image"
   );
 }

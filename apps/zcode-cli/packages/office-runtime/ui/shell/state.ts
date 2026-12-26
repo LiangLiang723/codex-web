@@ -13,6 +13,15 @@ import type { RevealedTarget, SelectionDetail } from "#ui/viewers/types.ts";
 
 // 面板外壳（main.tsx）共用的状态类型与持久化、错误描述等辅助函数，从 main.tsx 拆出以控制单文件规模。
 
+export function isPaged(kind: DocKind): boolean {
+  return kind === "pdf" || kind === "docx" || kind === "pptx";
+}
+
+/** Viewers with fit modes and zoom in the page control. */
+export function isZoomable(kind: DocKind): boolean {
+  return kind === "pdf" || kind === "docx";
+}
+
 export interface LoadedDoc {
   info: DocumentInfo;
   bytes: ArrayBuffer;

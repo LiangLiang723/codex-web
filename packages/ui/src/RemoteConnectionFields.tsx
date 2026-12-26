@@ -528,7 +528,7 @@ export function RemoteConnectionFields({
       ? root.querySelector<HTMLElement>(`[data-testid="${firstEmptyTestId}"]`)
       : root.closest("form")?.querySelector<HTMLElement>('button[type="submit"]');
     target?.focus();
-  }, [focusRequestKey]);
+  }, [focusRequestKey, host, username, sshAuthMethod, privateKeyPath]);
 
   const sshAliasField = (
     <div className="space-y-1">

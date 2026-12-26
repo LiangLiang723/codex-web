@@ -1,6 +1,6 @@
 # 双上游维护
 
-产品从 ZCode v4.0.0 的 Git 树分叉，`packages/web` 和 `packages/ui` 由 ZCode 提供。Gateway 作为 `upstream/codex-gateway` 子模块提供服务端基础。每次升级可以通过 Git 追溯两条历史。`selfhost/upstreams.lock.json` 记录两个已集成的完整 SHA，`upstream-history.jsonl` 追加每次变更的组合。分支名和标签用于查找候选版本，构建以 SHA 为准。
+产品从 ZCode v4.0.0 的 Git 树分叉，现已合入 [v4.2.0 主线快照](https://github.com/zai-org/ZCode/commit/82a618d43999f50b22115cfba5d602ec2c6b9e8b)，`packages/web` 和 `packages/ui` 由 ZCode 提供。Gateway 作为 `upstream/codex-gateway` 子模块提供服务端基础。每次升级可以通过 Git 追溯两条历史。`selfhost/upstreams.lock.json` 记录两个已集成的完整 SHA，`upstream-history.jsonl` 追加每次变更的组合。分支名和标签用于查找候选版本，构建以 SHA 为准。
 
 ```sh
 git submodule update --init --recursive

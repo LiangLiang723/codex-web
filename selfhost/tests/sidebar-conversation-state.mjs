@@ -213,7 +213,7 @@ try {
     await vite.ssrLoadModule(resolve(root, "../ui/src/lib/browserEnvironment.ts"));
   globalThis.window = {};
   installSelfhostBrowserStorage(storage);
-  const { draft } = initializeNewTaskDraft({ text: "" }, cwd, undefined, {}, scope);
+  const { draft } = initializeNewTaskDraft({ text: "" }, cwd, undefined, { providers: [] }, scope);
   assert.equal(draft.mode, pref.mode);
   assert.equal(draft.planEnabled, pref.planEnabled);
   assert.deepEqual(draft.modelSelection, pref.modelSelection);

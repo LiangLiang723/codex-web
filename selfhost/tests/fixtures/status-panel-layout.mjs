@@ -65,3 +65,63 @@ export async function verifyTableInset(page, statusLeft) {
   );
   await page.getByRole("button", { name: "收回表格滚动区域", exact: true }).click();
 }
+
+export function timelineChecks(timelineSelector) {
+  async function timelineScrollTop(page) {
+    return page.locator(timelineSelector).evaluate(async (element) => {
+      // A native drag can mount virtual rows. Read after their measurements settle.
+      let top = element.scrollTop;
+      let height = element.scrollHeight;
+      let stableFrames = 0;
+      for (let frame = 0; frame < 20 && stableFrames < 4; frame += 1) {
+        await new Promise((resolveFrame) => requestAnimationFrame(resolveFrame));
+        stableFrames =
+          top === element.scrollTop && height === element.scrollHeight ? stableFrames + 1 : 0;
+        top = element.scrollTop;
+        height = element.scrollHeight;
+      }
+      return top;
+    });
+  }
+
+  async function waitForTimelineBottom(page) {
+    await page
+      .waitForFunction((selector) => {
+        const scroll = document.querySelector(selector);
+        return (
+          scroll?.dataset.following === "true" &&
+          scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2
+        );
+      }, timelineSelector)
+      .catch(async (error) => {
+        const state = await page.locator(timelineSelector).evaluate((scroll) => ({
+          following: scroll.dataset.following,
+          top: scroll.scrollTop,
+          bottom: scroll.scrollHeight - scroll.clientHeight,
+        }));
+        throw new Error(`The timeline did not reach the bottom: ${JSON.stringify(state)}`, {
+          cause: error,
+        });
+      });
+  }
+
+  async function verifyIndependentStatusScroll(page, selector) {
+    const before = await timelineScrollTop(page);
+    const scroller = page.locator(selector);
+    const { x, y, range } = await scroller.evaluate((element) => {
+      const bounds = element.getBoundingClientRect();
+      return {
+        x: bounds.left + 5,
+        y: bounds.top + 60,
+        range: element.scrollHeight - element.clientHeight,
+      };
+    });
+    assert(range > 0, "The fixture needs a long status panel");
+    await page.mouse.move(x, y);
+    await page.mouse.wheel(0, range + 120);
+    await page.waitForFunction((area) => document.querySelector(area)?.scrollTop > 0, selector);
+    assert.equal(await timelineScrollTop(page), before);
+    await scroller.evaluate((element) => (element.scrollTop = 0));
+  }
+  return { timelineScrollTop, waitForTimelineBottom, verifyIndependentStatusScroll };
+}

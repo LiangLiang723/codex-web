@@ -210,23 +210,24 @@ export const XlsxView = forwardRef<ViewerHandle, ViewerProps>(function XlsxView(
 
   const sheetName = controller.activeSheet?.name ?? controller.activeTab?.name ?? "";
 
+  const activeRow = controller.activeCell?.row;
+  const activeColumn = controller.activeCell?.col;
   // Location: active sheet and cell.
   useEffect(() => {
     if (!sheetName) return;
-    const cell = controller.activeCell;
     callbacks.current.onLocation(
-      cell
+      activeRow !== undefined && activeColumn !== undefined
         ? formatLocator({
             kind: "xlsx",
             sheet: sheetName,
             range: {
-              start: { row: cell.row + 1, col: cell.col + 1 },
-              end: { row: cell.row + 1, col: cell.col + 1 },
+              start: { row: activeRow + 1, col: activeColumn + 1 },
+              end: { row: activeRow + 1, col: activeColumn + 1 },
             },
           })
         : formatLocator({ kind: "xlsx", sheet: sheetName }),
     );
-  }, [sheetName, controller.activeCell?.row, controller.activeCell?.col]);
+  }, [sheetName, activeRow, activeColumn]);
 
   // Selection: report the selected range (or active cell) with its values.
   const selectionKey = controller.selection
@@ -234,9 +235,11 @@ export const XlsxView = forwardRef<ViewerHandle, ViewerProps>(function XlsxView(
     : controller.activeCellAddress;
   useEffect(() => {
     if (!sheetName || !readyRef.current) return;
+    // 控制器包装对象每次渲染都会变化，按选区键触发上报并读取同一帧的值。
+    const currentController = controllerRef.current;
     const range =
-      controller.selection ??
-      (controller.activeCell ? { start: controller.activeCell, end: controller.activeCell } : null);
+      currentController.selection ??
+      (currentController.activeCell ? { start: currentController.activeCell, end: currentController.activeCell } : null);
     if (!range) return;
     let current = true;
     const at = anchorOf(sheetName, range);
@@ -254,7 +257,7 @@ export const XlsxView = forwardRef<ViewerHandle, ViewerProps>(function XlsxView(
       locate: () => (pressed ? pressBox(rootRef.current, pressed) : null),
       user,
     };
-    void rangeText(controller, range).then(
+    void rangeText(currentController, range).then(
       (text) => current && callbacks.current.onSelect({ at, text }, detail),
       () => current && callbacks.current.onSelect({ at, text: "" }, detail),
     );

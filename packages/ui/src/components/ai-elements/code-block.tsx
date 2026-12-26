@@ -19,6 +19,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import type { BundledTheme } from "shiki";
 import { CodeViewer } from "@/components/ui/code-viewer.js";
@@ -112,31 +113,14 @@ function resolveCodeBlockDisplayFile(language: string, displayFile?: string) {
   );
 }
 
-function useDocumentVisibilityRevision(enabled: boolean): number {
-  const [revision, setRevision] = useState(0);
-
-  useEffect(() => {
-    // 普通代码块数量和消息流同量级，不能为非 Mermaid 块批量注册页面可见性监听。
-    if (!enabled) {
-      return;
-    }
-
-    if (typeof document === "undefined" || typeof document.addEventListener !== "function") {
-      return;
-    }
-
-    const handleVisibilityChange = () => {
-      setRevision((current) => current + 1);
-    };
-
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () => {
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-    };
-  }, [enabled]);
-
-  return revision;
+// 普通代码块不注册监听，Mermaid 以实际可见性为快照，避免订阅前的状态变化丢失。
+function subscribeToVisibility(onChange: () => void) {
+  if (typeof document === "undefined") return () => {};
+  document.addEventListener("visibilitychange", onChange);
+  return () => document.removeEventListener("visibilitychange", onChange);
 }
+
+const skipVisibilitySubscription = () => () => {};
 
 // Context
 const CodeBlockContext = createContext<CodeBlockContextType>({
@@ -276,16 +260,20 @@ export const CodeBlock = ({
   const [mermaidPreviewSvg, setMermaidPreviewSvg] = useState<string | null>(null);
   const [mermaidPreviewOpen, setMermaidPreviewOpen] = useState(false);
   const canRenderMermaidCode = renderMermaid && shouldRenderMermaidCodeBlock(language, code);
-  const documentVisibilityRevision = useDocumentVisibilityRevision(canRenderMermaidCode);
+  const documentVisibilityState = useSyncExternalStore(
+    canRenderMermaidCode ? subscribeToVisibility : skipVisibilitySubscription,
+    getCurrentMermaidDocumentVisibility,
+    getCurrentMermaidDocumentVisibility,
+  );
   const mermaidAutoRenderDecision = useMemo(() => {
     if (!canRenderMermaidCode) {
       return null;
     }
 
     return resolveMermaidAutoRenderDecision(code, {
-      documentVisibilityState: getCurrentMermaidDocumentVisibility(),
+      documentVisibilityState,
     });
-  }, [canRenderMermaidCode, code, documentVisibilityRevision]);
+  }, [canRenderMermaidCode, code, documentVisibilityState]);
   const shouldRenderMermaid =
     canRenderMermaidCode && mermaidAutoRenderDecision?.shouldRender === true;
 

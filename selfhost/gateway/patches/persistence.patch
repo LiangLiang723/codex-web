@@ -1,3 +1,35 @@
+diff --git a/server/utils/gateway/auth/users.ts b/server/utils/gateway/auth/users.ts
+index 0314235db..f34657b41 100644
+--- a/server/utils/gateway/auth/users.ts
++++ b/server/utils/gateway/auth/users.ts
+@@ -25,6 +25,9 @@ export interface AuthSession {
+ }
+ 
+ const SESSION_DAYS = 30;
++// 持久登录仍走统一的摘要校验、撤销和过期查询。数据库要求非空且按 ISO 时间排序，
++// 用四位年份的上界表示持续有效，避免 NULL 绕过各处的 expires_at 比较。
++const REMEMBERED_SESSION_END = "9999-12-31T23:59:59.999Z";
+ 
+ export const userStore = {
+   createUser(username: string, password: string) {
+@@ -58,13 +61,15 @@ export const userStore = {
+       : null;
+   },
+ 
+-  async login(username: string, password: string): Promise<AuthSession | null> {
++  async login(username: string, password: string, rememberMe = false): Promise<AuthSession | null> {
+     const user = this.findByUsername(username);
+     if (!user || !user.isActive || !verifyPassword(password, user.passwordHash)) {
+       return null;
+     }
+     const token = randomBytes(32).toString("base64url");
+-    const expiresAt = new Date(Date.now() + SESSION_DAYS * 86_400_000).toISOString();
++    const expiresAt = rememberMe
++      ? REMEMBERED_SESSION_END
++      : new Date(Date.now() + SESSION_DAYS * 86_400_000).toISOString();
+     const now = new Date().toISOString();
+     gatewayDatabase()
+       .prepare(
 diff --git a/server/utils/gateway/config/pinned-thread-events.ts b/server/utils/gateway/config/pinned-thread-events.ts
 index e0f9610..f9168d8 100644
 --- a/server/utils/gateway/config/pinned-thread-events.ts
