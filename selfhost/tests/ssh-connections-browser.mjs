@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { codexManagerFixture } from "./fixtures/codex-manager.mjs";
 import { browserStateFixture } from "./fixtures/browser-state.mjs";
 import { resolve } from "node:path";
 import { chromium } from "playwright-core";
@@ -167,6 +168,7 @@ async function verify(page, origin) {
     };
     return route.fulfill({ json: values[url.pathname] ?? {} });
   });
+  const codex = await codexManagerFixture(page);
   const emitHost = (status, hostId = 2, message) =>
     socket.send(JSON.stringify({ type: "host.lifecycle", event: { hostId, status, message } }));
   await page.routeWebSocket("**/api/realtime", (ws) => {
@@ -252,6 +254,7 @@ async function verify(page, origin) {
   const catalog = page.getByTestId("selfhost-ssh-catalog");
   await catalog.waitFor();
   assert.equal(new URL(page.url()).searchParams.get("thread"), thread.id);
+  await codex.fromCatalog(catalog);
   await button(catalog, "添加主机").click();
   const form = page.getByTestId("selfhost-ssh-host-form");
   assert(await page.locator(`html.theme-${theme}`).count());
@@ -369,6 +372,7 @@ async function verify(page, origin) {
     await button(page, "返回任务首页").click();
   }
   await footer.getByText("fixture-account", { exact: true }).waitFor();
+  await codex.fromAccount(footer);
   await footer.click();
   await page.getByRole("menuitem", { name: "账号设置" }).click();
   const account = page.getByRole("dialog", { name: "账号设置" });
@@ -404,7 +408,7 @@ try {
       try {
         await verify(await context.newPage(), origin);
         process.stdout.write(
-          `PASS SSH connection, icon foreground and account avatar at ${width}px\n`,
+          `PASS SSH connection, Codex quota and updates, icon foreground and account avatar at ${width}px\n`,
         );
       } finally {
         await context.close();

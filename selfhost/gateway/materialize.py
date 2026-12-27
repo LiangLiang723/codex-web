@@ -52,6 +52,8 @@ def main():
     shutil.copytree(HERE / "overlay", dest / "server", dirs_exist_ok=True)
     # 实际发送与 Web 历史投影共用原生附件清单格式。
     shutil.copy2(ROOT / "packages/web/src/selfhost/nativeTurnInput.ts", dest / "server/utils/selfhost-native-turn-input.ts")
+    # 额度和更新接口共用同一份运行时校验，构建产物不依赖浏览器模块。
+    shutil.copy2(ROOT / "packages/web/src/selfhost/codexManagement.ts", dest / "server/utils/selfhost-codex-contract.ts")
     for name in ("package.json","package-lock.json","nitro.config.ts"):
         if (HERE/name).exists():
             shutil.copy2(HERE/name, dest/name)

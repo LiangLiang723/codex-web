@@ -1,5 +1,14 @@
 import "@fortawesome/fontawesome-free/css/all.min.css";
-import { useCallback, useEffect, useMemo, useState, useRef, type ReactNode } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useRef,
+  type ReactNode,
+} from "react";
 import { Root, ZCodeIntlProvider, useZCodeIntl, Button } from "@zcode/ui";
 import { z } from "zod";
 import { createWebPlatform } from "#src/platform/index.js";
@@ -24,6 +33,7 @@ import type { WorkspaceStartup } from "./workspaceStartup.js";
 type WorkspaceDraft = NonNullable<Parameters<typeof Root>[0]["initialTaskDraft"]>;
 type DraftHandoff = { identity: string; draft: WorkspaceDraft };
 const lastProjectSchema = z.object({ hostId: z.number(), cwd: z.string() });
+const CodexManager = lazy(() => import("./CodexManager.js"));
 
 function workspaceKey(host: Host, cwd: string) {
   return JSON.stringify([
@@ -62,6 +72,7 @@ function Workbench({
   // 切换登录后，新主机挑战不能和上一账号目录中的同号主机匹配。
   const catalog = catalogSnapshot?.gateway === gateway ? catalogSnapshot : null;
   const [managing, setManaging] = useState(false);
+  const [codexTarget, setCodexTarget] = useState<{ gateway: Gateway; key: string } | null>(null);
   const [catalogTargetId, setCatalogTargetId] = useState<number | null>(null);
   const [workspaceAttempt, setWorkspaceAttempt] = useState(0);
   const [route, setRoute] = useState(location.search);
@@ -98,6 +109,11 @@ function Workbench({
     cwd = query.get("cwd") ?? "",
     thread = query.get("thread") ?? undefined;
   const host = catalog?.hosts.find((h) => h.id === hostId);
+  const codexHost =
+    codexTarget?.gateway === gateway
+      ? catalog?.hosts.find((candidate) => workspaceKey(candidate, "") === codexTarget.key)
+      : undefined;
+  const currentHostKey = host && workspaceKey(host, "");
   const selectedId = host?.id,
     selectedName = host?.name,
     selectedAvatar = host?.avatar;
@@ -130,6 +146,7 @@ function Workbench({
     history.pushState({}, "", location.pathname + (search ? "?" + search : ""));
     setRoute(location.search);
     setManaging(false);
+    setCodexTarget(null);
     setCatalogTargetId(null);
     setError("");
   }, []);
@@ -192,6 +209,7 @@ function Workbench({
       navigationVersion.current++;
       setDraftHandoff(null);
       setManaging(false);
+      setCodexTarget(null);
       setCatalogTargetId(null);
       setRoute(location.search);
     };
@@ -336,6 +354,9 @@ function Workbench({
                 ? { username: profile.username, avatarUrl: profile.avatar ?? undefined }
                 : undefined,
               manage,
+              openCodex: () => {
+                if (currentHostKey) setCodexTarget({ gateway, key: currentHostKey });
+              },
               account,
               logout,
             },
@@ -349,7 +370,18 @@ function Workbench({
         return { activated: false };
       },
     }),
-    [selectedId, selectedName, selectedAvatar, navigate, manage, account, logout, profile],
+    [
+      selectedId,
+      selectedName,
+      selectedAvatar,
+      navigate,
+      manage,
+      account,
+      logout,
+      profile,
+      currentHostKey,
+      gateway,
+    ],
   );
   const sshConnection = host && hostConnections[host.id];
   const sshStatus = sshConnection?.status;
@@ -474,6 +506,7 @@ function Workbench({
       refresh={refresh}
       logout={logout}
       account={account}
+      openCodex={(target) => setCodexTarget({ gateway, key: workspaceKey(target, "") })}
       select={select}
       onConnecting={setCatalogTargetId}
       cancelConnection={cancelHostConnection}
@@ -487,7 +520,23 @@ function Workbench({
       }
     />
   );
-  if (!host || !cwd || !opened) return withConnectionFeedback(renderCatalog(false));
+  const codexManager = codexHost && (
+    <Suspense fallback={fallback}>
+      <CodexManager
+        key={workspaceKey(codexHost, "")}
+        host={codexHost}
+        gateway={gateway}
+        close={() => setCodexTarget(null)}
+      />
+    </Suspense>
+  );
+  if (!host || !cwd || !opened)
+    return withConnectionFeedback(
+      <>
+        {renderCatalog(false)}
+        {codexManager}
+      </>,
+    );
   const services = opened.services;
   // 桌面在点击新建前已有可编辑的输入框。首屏使用同一主机登记的项目，避免快速输入先写入未归类草稿。
   const initialProject = catalog?.projects.find(
@@ -544,6 +593,7 @@ function Workbench({
         webRemoteControlFeatureEnabled={false}
       />
       {managing ? renderCatalog(true) : null}
+      {codexManager}
     </ZCodeIntlProvider>,
   );
 }

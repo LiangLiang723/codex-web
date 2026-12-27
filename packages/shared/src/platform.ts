@@ -851,6 +851,8 @@ export interface IPlatformService {
     avatar: string;
     profile?: { username: string; avatarUrl?: string };
     manage(): void;
+    /** 打开当前 SSH 主机的 Codex 额度与版本管理。 */
+    openCodex?(): void;
     account(): void;
     logout(): void;
   };

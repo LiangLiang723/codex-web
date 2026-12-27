@@ -3,7 +3,7 @@ import { useSetInterfaceModeWithTelemetry } from "@/lib/appTelemetry.js";
 import { SidebarNativeTooltip, ControlHintTooltip } from "@/ControlHintTooltip.js";
 /* oxlint-disable eslint(max-lines) -- footer 聚合账户、主题、模式和快捷键菜单。 */
 import type { Locale, UserInfo } from "@zcode/shared";
-import { memo, useCallback, useEffect, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { DesktopCommandIds, LOCALE_NATIVE_NAMES, SUPPORTED_LOCALES } from "@zcode/shared";
 import {
   TID_LOGIN_MENU_ITEM,
@@ -34,6 +34,7 @@ import {
   PencilRuler,
   Globe,
   Gift,
+  Gauge,
   LoaderCircle,
   LogInIcon,
   LogOut,
@@ -202,6 +203,7 @@ export const WorkspaceSidebarFooter = memo(function WorkspaceSidebarFooterCompon
       : intl.formatMessage({ id: "settings.title" });
   const usageButtonClick = onUsageClick ?? onSettingsButtonClick;
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const pendingCodexDialog = useRef<(() => void) | undefined>(undefined);
   const [desktopZoomLevel, setDesktopZoomLevel] = useState(0);
   const runDesktopZoomCommand = useCallback(
     (command: (typeof DesktopCommandIds)["ZoomIn" | "ZoomOut" | "ResetZoom"]) => {
@@ -266,6 +268,15 @@ export const WorkspaceSidebarFooter = memo(function WorkspaceSidebarFooterCompon
             align="start"
             className="w-max min-w-50 max-w-[calc(100vw-2rem)]"
             forceMount
+            onCloseAutoFocus={(event) => {
+              // 直接在菜单选择时挂载模态框，快速关闭会让两个 Radix 层交错恢复
+              // body 的指针锁。等菜单释放焦点后再交给对话框，避免页面无法点击。
+              const open = pendingCodexDialog.current;
+              if (!open) return;
+              event.preventDefault();
+              pendingCodexDialog.current = undefined;
+              open();
+            }}
           >
             {user ? (
               <>
@@ -467,6 +478,16 @@ export const WorkspaceSidebarFooter = memo(function WorkspaceSidebarFooterCompon
             {workspace && (
               <>
                 <DropdownMenuSeparator />
+                {workspace.openCodex && (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      pendingCodexDialog.current = workspace.openCodex;
+                    }}
+                  >
+                    <Gauge className="size-4" />
+                    {intl.formatMessage({ id: "selfhost.codex.title" })}
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem onSelect={workspace.account}>
                   <Settings className="size-4" />
                   {intl.formatMessage({ id: "selfhost.account" })}

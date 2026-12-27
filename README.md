@@ -71,6 +71,12 @@ Mac 打包参数 `CODEX_WEB_BOT_PREBAKE_MATERIALS` 默认为 `glass,fluffy`，`C
 
 在主机列表顶部或工作区左下角菜单打开「账号设置」，输入当前密码后可单独修改用户名或密码，也可同时修改两者。修改成功后各设备重新登录，原有 SSH 主机和项目仍归原账号 ID。
 
+### 查看额度和更新 Codex
+
+从工作区左下角账号菜单打开「Codex 额度与更新」，或在「SSH 工作区」点相应主机的「额度与更新」。面板显示该主机默认 Codex 账号返回的额度、重置时间和可用积分。可以单独刷新额度或检查新版本。
+
+选择「更新 Codex」并确认后，主机用官方 `codex update` 更新 CLI。若受管的 App Server 仍是旧版，可以另外确认「更新 App Server」，将服务固定到 CLI 版本并重启。更新可能中断排队的工作，请在空闲时操作。外部客户端管理的服务需在原客户端更新。详见[额度和版本管理](specs/selfhost-codex/quota-and-updates.md)。
+
 ## 会话和操作
 
 - 模型菜单、思考强度、Lexical 输入框、文件引用、会话列表和消息时间线使用 upstream ZCode 组件。模型来自所选 SSH 主机和项目提供商的 `model/list`。已有 Thread 使用其原生提供商。

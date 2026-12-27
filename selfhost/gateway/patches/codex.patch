@@ -224,3 +224,46 @@ index 8f8f2c5..05c3465 100644
 +    ...(input.additionalContext !== undefined ? { additionalContext: input.additionalContext } : {}),
    };
  }
+diff --git a/server/utils/gateway/infra/codex/codex-upgrade-queue.ts b/server/utils/gateway/infra/codex/codex-upgrade-queue.ts
+index e6e47388..7838487e 100644
+--- a/server/utils/gateway/infra/codex/codex-upgrade-queue.ts
++++ b/server/utils/gateway/infra/codex/codex-upgrade-queue.ts
+@@ -10,12 +10,13 @@ import { remoteUpgradeTargetKey } from "./codex-upgrade-target";
+  * names and must not replace the same standalone installation concurrently.
+  */
+ export class CodexUpgradeCoordinator {
+-  private readonly remoteTargetLimit = new KeyedTaskLimiter(1);
++  // 手动更新和连接准备会从不同入口创建协调器，必须共用同一把远端锁。
++  private static readonly remoteTargetLimit = new KeyedTaskLimiter(1);
+ 
+   async run<T>(host: HostWithSecret, work: (attempt: number) => Promise<T>) {
+     // The lock is per physical target rather than global: unrelated hosts can upgrade in parallel,
+     // while duplicate entries for one SSH identity are still re-checked after the first completes.
+-    return await this.remoteTargetLimit.run(remoteUpgradeTargetKey(host), async () => {
++    return await CodexUpgradeCoordinator.remoteTargetLimit.run(remoteUpgradeTargetKey(host), async () => {
+       return await this.runAttempt(host, work);
+     });
+   }
+diff --git a/server/utils/gateway/infra/rpc/rpc.ts b/server/utils/gateway/infra/rpc/rpc.ts
+index 88eae449..16bb9139 100644
+--- a/server/utils/gateway/infra/rpc/rpc.ts
++++ b/server/utils/gateway/infra/rpc/rpc.ts
+@@ -1,6 +1,7 @@
+ import { EventEmitter } from "@posva/event-emitter";
+ import type { HostRecord, RpcEnvelope } from "~~/shared/types";
+ import { parseRpcEnvelope } from "~~/shared/runtime/app-server";
++import { submitCodexRequest } from "../codex/codex-maintenance";
+ import { SUPPORTED_CODEX_VERSION } from "../codex/codex-version";
+ import { codexRuntime } from "../host-services";
+ import { hostLifecycleBus } from "../../state/host-events";
+@@ -162,8 +163,8 @@ export class CodexRpcClient extends EventEmitter<CodexRpcClientEvents> {
+     timeoutMs = 120_000,
+     parse?: RpcResponseParser<T>,
+   ): Promise<unknown> | Promise<T> {
+-    const response = this.requests.request(method, params, timeoutMs, (message) =>
+-      this.send(message),
++    const response = submitCodexRequest(this.host, method, () =>
++      this.requests.request(method, params, timeoutMs, (message) => this.send(message)),
+     );
+     return parse === undefined ? response : response.then(parse);
+   }

@@ -31,7 +31,8 @@ class GatewayOverlayTests(unittest.TestCase):
             source = Path(pin["path"])
             for path in [Path("selfhost/gateway"), source / "server", source / "shared"]:
                 shutil.copytree(ROOT / path, root / path, ignore=shutil.ignore_patterns("node_modules", "__pycache__"))
-            for path in [lock, source / "LICENSE", Path("packages/web/src/selfhost/nativeTurnInput.ts")]:
+            for path in [lock, source / "LICENSE", Path("packages/web/src/selfhost/nativeTurnInput.ts"),
+                         Path("packages/web/src/selfhost/codexManagement.ts")]:
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / path, root / path)
             script = "selfhost/gateway/materialize.py"

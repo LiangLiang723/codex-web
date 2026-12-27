@@ -33,6 +33,7 @@ type Props = {
   cancelConnection: (hostId: number) => boolean;
   onClose?: () => void;
   account: () => void;
+  openCodex: (host: Host) => void;
   logout: () => void;
 };
 
@@ -51,6 +52,7 @@ export function Catalog({
   cancelConnection,
   onClose,
   account,
+  openCodex,
   logout,
 }: Props) {
   const { intl } = useZCodeIntl();
@@ -74,8 +76,13 @@ export function Catalog({
     onConnecting(null);
   }
 
-  async function open(host: Host, directory: (signal: AbortSignal) => Promise<string>) {
+  async function open(host: Host, directory?: (signal: AbortSignal) => Promise<string>) {
     if (navigation.active) return;
+    const status = connections[host.id]?.status;
+    if (!directory && (status === "connected" || (!status && currentHostId === host.id))) {
+      openCodex(host);
+      return;
+    }
     const controller = new AbortController();
     navigation.active = controller;
     setError(null);
@@ -84,6 +91,8 @@ export function Catalog({
     onConnecting(host.id);
     try {
       await waitForHostConnection(gateway, host.id, controller.signal);
+      controller.signal.throwIfAborted();
+      if (!directory) return openCodex(host);
       const cwd = await directory(controller.signal);
       // 项目读取可能在取消后才结束，旧请求不能切走当前对话。
       if (!controller.signal.aborted) select(host, cwd);
@@ -230,6 +239,14 @@ export function Catalog({
                 }}
               >
                 {t("selfhost.ssh.openDirectory")}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={entering !== null}
+                onClick={() => void open(host)}
+              >
+                {t("selfhost.codex.entry")}
               </Button>
               <Button
                 size="sm"
